@@ -9,20 +9,22 @@ interface ParamValueProps {
   paramKey: ParamKey
   className?: string
   actualParams?: Partial<TaskParams>
+  tooltip?: string
 }
 
 interface ActualValueBadgeProps {
   value: string
   className?: string
   variant?: 'highlight' | 'normal'
+  tooltip?: string
 }
 
-export function ActualValueBadge({ value, className = '', variant = 'highlight' }: ActualValueBadgeProps) {
+export function ActualValueBadge({ value, className = '', variant = 'highlight', tooltip = 'API 实际响应值' }: ActualValueBadgeProps) {
   const [tooltipVisible, setTooltipVisible] = useState(false)
   const touchTimerRef = useRef<number | null>(null)
   const colorClass = variant === 'normal'
-    ? 'bg-gray-100 text-gray-500 dark:bg-white/[0.04] dark:text-gray-400'
-    : 'bg-yellow-100 text-yellow-800 dark:bg-yellow-500/20 dark:text-yellow-300'
+    ? 'bg-fill text-fg-muted'
+    : 'bg-tint-yellow-strong text-yellow-800 dark:text-yellow-300'
 
   useEffect(() => () => {
     if (touchTimerRef.current != null) window.clearTimeout(touchTimerRef.current)
@@ -57,7 +59,7 @@ export function ActualValueBadge({ value, className = '', variant = 'highlight' 
     >
       {value}
       <ViewportTooltip visible={tooltipVisible} className="whitespace-nowrap">
-        API 实际响应值
+        {tooltip}
       </ViewportTooltip>
     </span>
   )
@@ -69,41 +71,53 @@ export function getParamDisplay(task: TaskRecord, paramKey: ParamKey, actualPara
     : task.params[paramKey]
   const actualValue = actualParams?.[paramKey]
   const hasActualValue = actualValue !== undefined && actualValue !== null
-  const displayValue = hasActualValue ? actualValue : requestedValue
+  const actualOnly = hasActualValue && (requestedValue == null || !supportsTaskParam(task, paramKey))
+  const displayValue = actualValue ?? requestedValue ?? '未设置'
   const isMismatch =
-    hasActualValue &&
+    hasActualValue && !actualOnly &&
     requestedValue !== 'auto' &&
+    // size 也可能是分辨率档位，只有像素宽高才能与图片尺寸直接比较。
+    (paramKey !== 'size' || /^\s*\d+\s*[xX×]\s*\d+\s*$/.test(String(requestedValue))) &&
     String(actualValue) !== String(requestedValue)
 
   return {
     displayValue: String(displayValue),
     isMismatch,
+    actualOnly,
     requestedValue: String(requestedValue),
     isAutoResolved: hasActualValue && requestedValue === 'auto' && String(actualValue) !== String(requestedValue),
   }
 }
 
-export function DetailParamValue({ task, paramKey, className = '', actualParams }: ParamValueProps) {
-  const { displayValue, isMismatch, requestedValue, isAutoResolved } = getParamDisplay(task, paramKey, actualParams)
+export function supportsTaskParam(task: TaskRecord, key: ParamKey) {
+  return !Array.isArray(task.paramSupport?.disabled) || !task.paramSupport.disabled.includes(key)
+}
+
+export function DetailParamValue({ task, paramKey, className = '', actualParams, tooltip }: ParamValueProps) {
+  const { displayValue, isMismatch, requestedValue, isAutoResolved, actualOnly } = getParamDisplay(task, paramKey, actualParams)
+
+  if (actualOnly) {
+    return <ActualValueBadge value={displayValue} variant="normal" className={className} tooltip={tooltip} />
+  }
 
   if (!isMismatch) {
     if (isAutoResolved) {
       return (
         <span className={`inline-flex items-center gap-1 ${className}`}>
-          <span className="text-gray-700 dark:text-gray-300">{requestedValue}</span>
-          <span className="text-gray-300 dark:text-gray-600">|</span>
-          <ActualValueBadge value={displayValue} variant="normal" className="rounded px-1 py-0.5" />
+          <span className="text-fg-body">{requestedValue}</span>
+          <span className="text-fg-disabled">|</span>
+          <ActualValueBadge value={displayValue} variant="normal" className="rounded px-1 py-0.5" tooltip={tooltip} />
         </span>
       )
     }
-    return <span className={`text-gray-700 dark:text-gray-300 ${className}`}>{displayValue}</span>
+    return <span className={`text-fg-body ${className}`}>{displayValue}</span>
   }
 
   return (
     <span className={`inline-flex items-center gap-1 ${className}`}>
-      <span className="text-gray-700 dark:text-gray-300">{requestedValue}</span>
-      <span className="text-gray-300 dark:text-gray-600">|</span>
-      <ActualValueBadge value={displayValue} className="rounded px-1 py-0.5" />
+      <span className="text-fg-body">{requestedValue}</span>
+      <span className="text-fg-disabled">|</span>
+      <ActualValueBadge value={displayValue} className="rounded px-1 py-0.5" tooltip={tooltip} />
     </span>
   )
 }

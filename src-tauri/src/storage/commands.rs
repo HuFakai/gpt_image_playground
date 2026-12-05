@@ -136,7 +136,19 @@ pub async fn conversations_replace(
     state: State<'_, StorageState>,
     conversations: Vec<Doc>,
 ) -> Result<()> {
-    run(state, move |s| s.replace_conversations(&conversations)).await
+    run(state, move |s| s.write_conversations(&conversations, None)).await
+}
+
+#[tauri::command]
+pub async fn conversations_update(
+    state: State<'_, StorageState>,
+    conversations: Vec<Doc>,
+    deleted_ids: Vec<String>,
+) -> Result<()> {
+    run(state, move |s| {
+        s.write_conversations(&conversations, Some(&deleted_ids))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -144,6 +156,24 @@ pub async fn image_get(state: State<'_, StorageState>, id: String) -> Result<Res
     run(state, move |s| s.get_file(Kind::Image, &id))
         .await
         .map(|found| Response::new(encode_file(found)))
+}
+
+#[tauri::command]
+pub async fn image_meta(state: State<'_, StorageState>, id: String) -> Result<Option<FileMeta>> {
+    run(state, move |s| s.image_meta(&id)).await
+}
+
+#[tauri::command]
+pub async fn image_dimensions_update(
+    state: State<'_, StorageState>,
+    id: String,
+    width: i64,
+    height: i64,
+) -> Result<bool> {
+    run(state, move |s| {
+        s.update_image_dimensions(&id, width, height)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -162,12 +192,21 @@ pub async fn images_clear(state: State<'_, StorageState>) -> Result<()> {
 }
 
 #[tauri::command]
-pub async fn image_ids(state: State<'_, StorageState>) -> Result<Vec<String>> {
-    run(state, |s| s.image_ids()).await
+pub async fn image_ids(
+    state: State<'_, StorageState>,
+    include_thumbnails: Option<bool>,
+) -> Result<Vec<String>> {
+    run(state, move |s| {
+        s.image_ids(include_thumbnails.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn image_paths(state: State<'_, StorageState>, ids: Vec<String>) -> Result<Vec<Option<String>>> {
+pub async fn image_paths(
+    state: State<'_, StorageState>,
+    ids: Vec<String>,
+) -> Result<Vec<Option<String>>> {
     run(state, move |s| s.image_paths(&ids)).await
 }
 

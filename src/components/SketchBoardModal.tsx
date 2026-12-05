@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { flushSync } from 'react-dom'
-import { MAX_INPUT_IMAGES, type SketchBoardRequest } from '../types'
+import type { SketchBoardRequest } from '../types'
 import { useStore } from '../store'
 import { canvasToBlob, loadImage } from '../lib/canvasImage'
 import { blobToDataUrl } from '../lib/dataUrl'
 import { storeImage } from '../lib/db'
 import { cacheImage, ensureImageCached } from '../lib/imageCache'
+import { getInputImageProfile, supportsImageMarkup } from '../domain/image'
 import {
   SKETCH_FONT_FAMILY,
   SKETCH_HANDLES,
@@ -326,14 +327,14 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
     if (erase) drawEraseStroke(inkCtx, erase)
   }
 
-  function drawScene(ctx: CanvasRenderingContext2D, items: SketchElement[], erase?: SketchEraseStroke | null) {
+  function drawScene(ctx: CanvasRenderingContext2D, items: SketchElement[], erase?: SketchEraseStroke | null, markup = markupImage) {
     const size = docSize!
     renderInk(items, erase)
     ctx.clearRect(0, 0, size.width, size.height)
     ctx.fillStyle = paperColor
     ctx.fillRect(0, 0, size.width, size.height)
     if (baseImage) ctx.drawImage(baseImage, 0, 0, size.width, size.height)
-    if (markupImage && !markupCleared) ctx.drawImage(markupImage, 0, 0, size.width, size.height)
+    if (markup && !markupCleared) ctx.drawImage(markup, 0, 0, size.width, size.height)
     ctx.drawImage(inkCanvas, 0, 0)
   }
 
@@ -836,19 +837,17 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
     if (!docSize || !canConfirm || isSaving) return
     const state = useStore.getState()
     const replaceIdx = replaceImageId ? state.inputImages.findIndex((img) => img.id === replaceImageId) : -1
-    if (replaceIdx < 0 && state.inputImages.length >= MAX_INPUT_IMAGES) {
-      showToast(`参考图数量已达上限（${MAX_INPUT_IMAGES} 张），无法继续添加`, 'error')
+
+    if (replaceIdx >= 0 && elements.length === 0 && !markupCleared) {
+      saveComments(replaceIdx)
+      showToast('评论已更新', 'success')
+      closeNow()
       return
     }
 
-    // 在参考图上画的内容保存为与原图同尺寸的透明标注层，原图保持不变；只改了评论时不必重新导出
-    if (replaceIdx >= 0 && baseImage && replaceImageId) {
-      if (elements.length === 0 && !markupCleared) {
-        saveComments(replaceIdx)
-        showToast('评论已更新', 'success')
-        closeNow()
-        return
-      }
+    // 支持独立标注的接口保留透明图层；其他模式保存合成图。
+    const keepMarkup = state.appMode === 'gallery' && supportsImageMarkup(getInputImageProfile(state)) && !state.maskDraft
+    if (replaceIdx >= 0 && baseImage && replaceImageId && keepMarkup) {
       try {
         setIsSaving(true)
         // 旧标注可能还没加载完，保存时直接从图片库读取，避免丢掉它
@@ -883,9 +882,20 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
     try {
       setIsSaving(true)
       const canvas = document.createElement('canvas')
-      canvas.width = docSize.width
-      canvas.height = docSize.height
-      drawScene(canvas.getContext('2d')!, elements)
+      canvas.width = baseImage?.naturalWidth ?? docSize.width
+      canvas.height = baseImage?.naturalHeight ?? docSize.height
+      const existingMarkup = existingMarkupId && !markupCleared
+        ? markupImage ?? await ensureImageCached(existingMarkupId).then((dataUrl) => dataUrl ? loadImage(dataUrl) : null)
+        : null
+      const ctx = canvas.getContext('2d')!
+      if (baseImage) {
+        ctx.drawImage(baseImage, 0, 0)
+        if (existingMarkup) ctx.drawImage(existingMarkup, 0, 0, canvas.width, canvas.height)
+        renderInk(elements)
+        ctx.drawImage(inkCanvas, 0, 0, canvas.width, canvas.height)
+      } else {
+        drawScene(ctx, elements, undefined, existingMarkup)
+      }
       const dataUrl = await blobToDataUrl(await canvasToBlob(canvas, 'image/png'))
       const id = await storeImage(dataUrl, 'upload')
       cacheImage(id, dataUrl)
@@ -898,7 +908,11 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
         return
       }
       if (replaceIdx >= 0) {
-        useStore.getState().replaceInputImage(replaceIdx, { id, dataUrl })
+        if (id === replaceImageId) {
+          useStore.getState().setInputImageMarkup(id, undefined)
+        } else {
+          useStore.getState().replaceInputImage(replaceIdx, { id, dataUrl })
+        }
         showToast('参考图已更新', 'success')
       } else {
         useStore.getState().addInputImage({ id, dataUrl })
@@ -990,15 +1004,15 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
                 )}
               </TooltipButton>
               {showShapeMenu && (
-                <div className="absolute left-1/2 top-full z-30 mt-2 grid w-max -translate-x-1/2 grid-cols-4 gap-1 rounded-2xl border border-gray-200/80 bg-white/95 p-1.5 shadow-xl backdrop-blur-md animate-fade-in dark:border-white/[0.08] dark:bg-gray-800/95">
+                <div className="popover-panel absolute left-1/2 top-full z-30 mt-2 grid w-max -translate-x-1/2 grid-cols-4 gap-1 rounded-2xl border-line p-1.5 animate-fade-in">
                   {SKETCH_SHAPES.map((item) => (
                     <TooltipButton
                       key={item}
                       tooltip={SHAPE_LABELS[item]}
                       className={`flex h-9 w-9 items-center justify-center rounded-xl transition ${
                         tool === 'shape' && shape === item
-                          ? 'bg-blue-50 text-blue-500 dark:bg-blue-500/15 dark:text-blue-400'
-                          : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-white/[0.08]'
+                          ? 'bg-tint-blue text-tone-blue'
+                          : 'text-fg-secondary hover:bg-fill'
                       }`}
                       onClick={() => {
                         setShape(item)
@@ -1037,7 +1051,7 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
       />
 
       {/* 画布区域：整个区域都是缩放视口，放大后画布可铺满 */}
-      <div className="relative min-h-0 flex-1 bg-gray-100/70 dark:bg-black/25">
+      <div className="relative min-h-0 flex-1 bg-sunken">
         <div
           ref={viewRef}
           className="absolute inset-0 flex touch-none select-none items-center justify-center overflow-hidden py-4 pl-16 pr-4 sm:px-20 sm:py-6"
@@ -1070,7 +1084,7 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
                   transformOrigin: '0 0',
                 }}
               >
-                <div className="absolute inset-0 overflow-hidden rounded-lg shadow-sm ring-1 ring-black/5 dark:ring-white/10" style={{ background: paperColor }}>
+                <div className="absolute inset-0 overflow-hidden rounded-lg shadow-sm ring-1 ring-edge" style={{ background: paperColor }}>
                   <canvas
                     ref={canvasRef}
                     width={docSize.width}
@@ -1138,7 +1152,7 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
           )}
         </div>
         {!isReady && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center text-sm text-gray-500 dark:text-gray-400">
+          <div className="absolute inset-0 z-20 flex items-center justify-center text-sm text-fg-muted">
             正在载入底图...
           </div>
         )}
@@ -1211,7 +1225,7 @@ function SketchBoardEditor({ baseImageSrc, replaceImageId }: SketchBoardRequest)
         <button
           onClick={handleConfirm}
           disabled={!canConfirm || isSaving}
-          className="flex h-10 flex-none items-center gap-1.5 rounded-xl bg-blue-500 px-4 text-sm font-medium text-white shadow-sm transition hover:bg-blue-600 active:bg-blue-700 disabled:opacity-50"
+          className="flex h-10 flex-none items-center gap-1.5 rounded-xl btn-primary px-4 text-sm font-medium shadow-sm transition active:bg-blue-700 disabled:opacity-50"
         >
           <CheckIcon />
           {isSaving ? '保存中...' : '完成'}

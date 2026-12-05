@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS, type ApiProfile } from '../types'
-import { createDefaultFalProfile, createDefaultOpenAIProfile, DEFAULT_SETTINGS, getActiveApiProfile, normalizeSettings } from './apiProfiles'
-import { callImageApi } from './api'
-import { appendModerationDetails } from './imageApiShared'
-import { DEFAULT_SVG_MODEL, isGptImage25PlusModel, isGptImage26PlusModel } from './imageModels'
-import { getParamDisabledReasons, normalizeParamsForSettings, supportsTransparentOutput } from './paramCompatibility'
+import { createDefaultFalProfile, createDefaultOpenAIProfile } from '../providers/profileConfig'
+import { DEFAULT_SETTINGS, getActiveApiProfile, normalizeSettings } from '../store/settingsSchema'
+import { callImageApi } from '../providers/registry'
+import { appendModerationDetails } from '../providers/imagePipeline'
+import {
+  DEFAULT_SVG_MODEL, isGptImage25PlusModel, isGptImage26PlusModel, normalizeParamsForSettings,
+  getImageOutputOptions, resolveImageSpec,
+} from '../domain/image'
 
 function createSettings(patch: Partial<ApiProfile>) {
   const profile = createDefaultOpenAIProfile({ apiKey: 'test-key', streamImages: false, ...patch })
@@ -77,10 +80,10 @@ describe('GPT Image 2.6 parameter compatibility', () => {
     expect(next).toMatchObject({ complexity: 'low', output_format: 'png' })
   })
 
-  it('keeps 2.6 params on fal.ai but caps quality at high and drops SVG', () => {
+  it('keeps 2.6 params on fal.ai and limits SVG output to one image', () => {
     const fal = createDefaultFalProfile({ apiKey: 'fal-key', model: 'openai/gpt-image-2.6/sunburst' })
     const settings = normalizeSettings({ ...DEFAULT_SETTINGS, profiles: [fal], activeProfileId: fal.id })
-    expect(normalizeParamsForSettings({ ...params, n: 3 }, settings)).toMatchObject({ quality: 'high', complexity: 'low', output_format: 'png', n: 3 })
+    expect(normalizeParamsForSettings({ ...params, n: 3 }, settings)).toMatchObject({ quality: 'high', complexity: 'low', output_format: 'svg', n: 1 })
     expect(normalizeParamsForSettings({ ...params, output_format: 'gif' }, settings).output_format).toBe('gif')
 
     const fal25 = createDefaultFalProfile({ apiKey: 'fal-key', model: 'openai/gpt-image-2.5/sunburst' })
@@ -88,18 +91,18 @@ describe('GPT Image 2.6 parameter compatibility', () => {
     expect(normalizeParamsForSettings(params, settings25)).toMatchObject({ quality: 'max', complexity: 'auto', output_format: 'png' })
   })
 
-  it('keeps 2.6 params in Codex CLI mode', () => {
+  it('applies Codex CLI restrictions to 2.6 params', () => {
     const next = normalizeParamsForSettings(params, createSettings({ model: 'gpt-image-2.6-flare', codexCli: true }))
-    expect(next).toMatchObject({ quality: 'auto', complexity: 'low', output_format: 'svg' })
+    expect(next).toMatchObject({ quality: 'auto', complexity: 'auto', output_format: 'png' })
   })
 
-  it('points Responses users to the image model when 2.6 params are unavailable', () => {
+  it('uses default image capabilities when the Responses image model is omitted', () => {
     const profile = getActiveApiProfile(createSettings({ apiMode: 'responses', model: 'gpt-image-2.6-sunburst', imageGenerationModel: '' }))
-    expect(getParamDisabledReasons(profile)).toMatchObject({
-      complexity: '当前图像模型不支持复杂度参数',
-      gif: '当前图像模型不支持此格式',
-      svg: '当前图像模型不支持此格式',
-    })
+    const { controls } = resolveImageSpec(createSettings({ apiMode: 'responses' }), profile, DEFAULT_PARAMS)
+    expect(controls.complexity.disabledReason).toBeUndefined()
+    for (const value of ['gif', 'svg']) {
+      expect(controls.output_format.options).toContainEqual(expect.objectContaining({ value, disabledReason: undefined }))
+    }
   })
 })
 
@@ -166,10 +169,10 @@ describe('GPT Image 2.6 requests', () => {
     expect(body).not.toHaveProperty('frame_duration_ms')
   })
 
-  it('sends complexity and the markup layer to the Images edit API', async () => {
+  it.each(['openai', 'new-api'])('%s 向 Images 编辑接口提交复杂度和标注图层', async (provider) => {
     const fetchMock = mockImageResponse()
     await callImageApi({
-      settings: createSettings({ model: 'gpt-image-2.6-sunburst' }),
+      settings: createSettings({ provider, baseUrl: 'https://example.test/gateway/v1', model: 'gpt-image-2.6-sunburst' }),
       prompt: 'prompt',
       params: { ...DEFAULT_PARAMS, complexity: 'low' },
       inputImageDataUrls: ['data:image/png;base64,aW1hZ2U='],
@@ -177,6 +180,7 @@ describe('GPT Image 2.6 requests', () => {
     })
 
     const body = getFormBody(fetchMock)
+    expect(fetchMock.mock.calls.some(([url]) => url === 'https://example.test/gateway/v1/images/edits')).toBe(true)
     expect(body.get('markup')).toBeInstanceOf(Blob)
     expect(body.has('mask')).toBe(false)
     expect(body.get('complexity')).toBe('low')
@@ -240,7 +244,7 @@ describe('GPT Image 2.6 requests', () => {
     })
 
     const body = getJsonBodies(fetchMock)[0]
-    expect(body).not.toHaveProperty('stream')
+    expect(body.stream).toBe(true)
     expect(body.tools[0]).toMatchObject({ complexity: 'high', output_format: 'gif', frame_count: 3 })
     expect(body.tools[0]).not.toHaveProperty('partial_images')
   })
@@ -283,10 +287,10 @@ describe('GPT Image 2.6 custom providers', () => {
   it('allows transparent SVG and GIF only when the template maps the native background', () => {
     const settings = createCustomSettings('gpt-image-2.6-flare')
     const profile = settings.profiles[0]
-    expect(supportsTransparentOutput(settings, profile, 'png')).toBe(true)
-    expect(supportsTransparentOutput(settings, profile, 'jpeg')).toBe(false)
-    expect(supportsTransparentOutput(settings, profile, 'gif')).toBe(false)
-    expect(supportsTransparentOutput(createSettings({ model: 'gpt-image-2.6-flare' }), createDefaultOpenAIProfile(), 'svg')).toBe(true)
+    expect(getImageOutputOptions(settings, profile, { ...DEFAULT_PARAMS, output_format: 'png' }).transparentReason).toBeUndefined()
+    expect(getImageOutputOptions(settings, profile, { ...DEFAULT_PARAMS, output_format: 'jpeg' }).transparentReason).toBeTruthy()
+    expect(getImageOutputOptions(settings, profile, { ...DEFAULT_PARAMS, output_format: 'gif' }).transparentReason).toBeTruthy()
+    expect(getImageOutputOptions(createSettings({ model: 'gpt-image-2.6-flare' }), createDefaultOpenAIProfile(), { ...DEFAULT_PARAMS, output_format: 'svg' }).transparentReason).toBeUndefined()
   })
 
   it('fills the template and omits fields that do not apply', async () => {
@@ -328,5 +332,72 @@ describe('moderation details', () => {
   it('keeps the message when details are missing or unknown', () => {
     expect(appendModerationDetails('blocked', undefined)).toBe('blocked')
     expect(appendModerationDetails('blocked', { moderation_stage: 'unknown', categories: [] })).toBe('blocked')
+  })
+})
+
+describe('SVG editing and GIF masks', () => {
+  it.each(['openai', 'new-api'])('%s 通过表单提交 SVG 编写模型和推理强度', async (provider) => {
+    const fetchMock = mockImageResponse()
+    await callImageApi({
+      settings: createSettings({ provider, baseUrl: 'https://example.test', model: 'gpt-image-2.6-flare', svgReasoningEffort: 'high' }),
+      prompt: 'vector', params: { ...DEFAULT_PARAMS, output_format: 'svg' },
+      inputImageDataUrls: ['data:image/png;base64,aW1hZ2U='],
+    })
+    const body = getFormBody(fetchMock)
+    expect(body.get('svg[model]')).toBe(DEFAULT_SVG_MODEL)
+    expect(body.get('svg[reasoning][effort]')).toBe('high')
+    expect(body.has('svg')).toBe(false)
+  })
+
+  it('sends SVG author reasoning in generation requests', async () => {
+    const fetchMock = mockImageResponse()
+    await callImageApi({
+      settings: createSettings({ model: 'gpt-image-2.6-flare', svgReasoningEffort: 'high' }),
+      prompt: 'vector', params: { ...DEFAULT_PARAMS, output_format: 'svg' }, inputImageDataUrls: [],
+    })
+    expect(getJsonBodies(fetchMock)[0].svg).toEqual({ model: DEFAULT_SVG_MODEL, reasoning: { effort: 'high' } })
+  })
+
+  it('rejects GIF masks before sending a request', async () => {
+    const fetchMock = mockImageResponse()
+    await expect(callImageApi({
+      settings: createSettings({ model: 'gpt-image-2.6-flare' }),
+      prompt: 'animate', params: { ...DEFAULT_PARAMS, output_format: 'gif' },
+      inputImageDataUrls: [], maskDataUrl: 'data:image/png;base64,aW1hZ2U=',
+    })).rejects.toThrow('GIF 不支持遮罩')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('Responses SVG defaults and GIF lifecycle streaming', () => {
+  it.each([
+    [{}, undefined],
+    [{ svgReasoningEffort: 'high' }, { reasoning: { effort: 'high' } }],
+    [{ svgModel: 'gpt-6-luna', svgReasoningEffort: 'low' }, { model: 'gpt-6-luna', reasoning: { effort: 'low' } }],
+  ])('preserves optional SVG author settings: %j', async (patch, expected) => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      output: [{ type: 'image_generation_call', result: 'aW1hZ2U=' }],
+    }), { headers: { 'Content-Type': 'application/json' } }))
+    await callImageApi({
+      settings: createSettings({ apiMode: 'responses', model: 'gpt-6.1-sol', imageGenerationModel: 'gpt-image-2.6-flare', ...patch } as Partial<ApiProfile>),
+      prompt: 'vector', params: { ...DEFAULT_PARAMS, output_format: 'svg' }, inputImageDataUrls: [],
+    })
+    expect(getJsonBodies(fetchMock)[0].tools[0].svg).toEqual(expected)
+  })
+
+  it.each(['openai', 'new-api'])('%s 从 Responses 流读取最终 GIF', async (provider) => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+      'data: ' + JSON.stringify({ type: 'response.created', response: { output: [] } }) + '\n\n' +
+      'data: ' + JSON.stringify({ type: 'response.completed', response: { output: [{ type: 'image_generation_call', result: 'aW1hZ2U=' }] } }) + '\n\n',
+      { headers: { 'Content-Type': 'text/event-stream' } },
+    ))
+    const result = await callImageApi({
+      settings: createSettings({ provider, baseUrl: 'https://example.test', apiMode: 'responses', model: 'gpt-6.1-sol', imageGenerationModel: 'gpt-image-2.6-flare', streamImages: true, streamPartialImages: 3 }),
+      prompt: 'animate', params: { ...DEFAULT_PARAMS, output_format: 'gif' }, inputImageDataUrls: [],
+    })
+    const body = getJsonBodies(fetchMock)[0]
+    expect(body.stream).toBe(true)
+    expect(body.tools[0]).not.toHaveProperty('partial_images')
+    expect(result.images).toEqual(['data:image/gif;base64,aW1hZ2U='])
   })
 })

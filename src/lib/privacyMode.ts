@@ -12,6 +12,7 @@ export interface PrivacyInputSnapshot {
   galleryInputDraft: AgentInputDraft | null
   agentInputDrafts: Record<string, AgentInputDraft>
   activeAgentConversationId: string | null
+  agentEditingRoundId?: string | null
   reusedTaskApiProfileId: string | null
   reusedTaskApiProfileName: string | null
   reusedTaskApiProfileMissing: boolean
@@ -46,6 +47,7 @@ export function createPrivacyModeState(state: PrivacySourceState, now: number): 
       galleryInputDraft: state.galleryInputDraft,
       agentInputDrafts: state.agentInputDrafts,
       activeAgentConversationId: state.activeAgentConversationId,
+      agentEditingRoundId: state.agentEditingRoundId ?? null,
       reusedTaskApiProfileId: state.reusedTaskApiProfileId,
       reusedTaskApiProfileName: state.reusedTaskApiProfileName,
       reusedTaskApiProfileMissing: state.reusedTaskApiProfileMissing,
@@ -70,7 +72,7 @@ export function getPrivacySnapshotImageIds(privacy: PrivacyModeState | null) {
   if (!privacy) return []
   const snapshot = privacy.inputSnapshot
   return [snapshot, snapshot.galleryInputDraft, ...Object.values(snapshot.agentInputDrafts)]
-    .flatMap((draft) => draft?.inputImages.map((img) => img.id) ?? [])
+    .flatMap((draft) => draft?.inputImages.flatMap((img) => img.markupImageId ? [img.id, img.markupImageId] : [img.id]) ?? [])
 }
 
 /** 退出隐私模式时的输入框：恢复进入前的草稿，丢弃隐私模式中未提交的输入 */
@@ -80,6 +82,7 @@ export function restorePrivacyInputState(snapshot: PrivacyInputSnapshot, current
   return {
     galleryInputDraft,
     agentInputDrafts,
+    agentEditingRoundId: null,
     ...(current.appMode === 'gallery'
       ? restoreGalleryInputDraftState(galleryInputDraft)
       : restoreAgentInputDraftState(agentInputDrafts, current.activeAgentConversationId)),

@@ -16,7 +16,7 @@ export const AGNES_IMAGE_SIZES = {
 } as const
 
 export function isAgnesImageProfile(profile: ApiProfile) {
-  return profile.provider === 'agnes' || (profile.provider === 'openai' && profile.apiMode === 'images' && /^agnes-image-/i.test(profile.model.trim()))
+  return profile.provider === 'agnes' || ((profile.provider === 'openai' || profile.provider === 'new-api') && profile.apiMode === 'images' && /^agnes-image-/i.test(profile.model.trim()))
 }
 
 export function getAgnesImageSize(size: string) {

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentConversation, AppSettings, FavoriteCollection } from '../types'
 import { DEFAULT_PARAMS } from '../types'
-import { DEFAULT_IMAGES_MODEL, DEFAULT_SETTINGS, switchApiProfileProvider } from './apiProfiles'
+import { DEFAULT_IMAGES_MODEL, switchApiProfileProvider } from '../providers/profileConfig'
+import { DEFAULT_SETTINGS } from '../store/settingsSchema'
 import { DEFAULT_FAVORITE_COLLECTION_ID } from './favoriteState'
 import { createPersistedState, mergePersistedAgentConversations, migratePersistedState, normalizePersistedState } from './persistedState'
 
@@ -81,6 +82,12 @@ describe('persisted state codec', () => {
       model: 'saved-text-model',
       imageGenerationModel: imageGenerationModel ?? '',
     })
+  })
+
+  it('旧草稿的搜索开关默认关闭，已保存的偏好保持原值', () => {
+    expect(normalizePersistedState({ params: {} }, fallback())!.state.params).toMatchObject({ google_search: false, image_search: false })
+    expect(normalizePersistedState({ params: { google_search: true, image_search: false } }, fallback())!.state.params)
+      .toMatchObject({ google_search: true, image_search: false })
   })
 
   it('retains new defaults when no settings were persisted', () => {
@@ -180,6 +187,26 @@ describe('persisted state codec', () => {
     expect(result.state.agentConversations[0].rounds[0]).toMatchObject({ status: 'error', error: '上次请求已中断' })
     expect(result.state.agentInputDrafts['conversation-a']).toMatchObject({ prompt: '旧版 Agent 草稿', inputImages: [imageA] })
     expect(result.state.prompt).toBe('旧版 Agent 草稿')
+    expect(result.state.galleryInputDraft).toBeNull()
+  })
+
+  it('restores the shared input from a legacy Agent session before its first send', () => {
+    const restored = normalizePersistedState({
+      appMode: 'agent', agentConversations: [], prompt: '第一条消息', inputImages: [imageA],
+    }, fallback())!.state
+    expect(restored).toMatchObject({ activeAgentConversationId: null, prompt: '第一条消息', inputImages: [imageA], galleryInputDraft: null })
+  })
+
+  it('keeps the gallery draft out of an empty Agent composer on reload', () => {
+    const state = { ...source(), appMode: 'agent' as const, prompt: '', inputImages: [],
+      galleryInputDraft: { prompt: '画廊输入', inputImages: [imageA], maskDraft: null, maskEditorImageId: null },
+    }
+    const stored = createPersistedState(state)
+    expect(stored.prompt).toBe('画廊输入')
+    for (const activeAgentConversationId of [state.activeAgentConversationId, null]) {
+      const restored = normalizePersistedState({ ...stored, activeAgentConversationId }, { ...fallback(), agentConversations: [] })!.state
+      expect(restored).toMatchObject({ prompt: '', inputImages: [], agentInputDrafts: {}, galleryInputDraft: { prompt: '画廊输入' } })
+    }
   })
 
   it('persists gallery and Agent drafts only when input persistence is enabled', () => {
@@ -396,4 +423,19 @@ describe('persisted state codec', () => {
     expect(merged.map((item) => item.id)).toEqual(['first', 'same'])
     expect(merged[1].title).toBe('legacy')
   })
+})
+
+it('旧设置及预置快照为服务商引用和任务迁移保留同一个可用 ID', () => {
+  const legacy = { id: 'new-api', name: '旧服务商', submit: {} }
+  const previous = { customProviders: [legacy], profiles: [{ provider: 'new-api' }] }
+  const raw = { settings: { ...previous, customProviders: [legacy, { ...legacy, id: 'custom-new-api' }] },
+    previousPresetConfig: previous, dismissedPresetProviderIds: ['new-api', 'other'] }
+  const restored = normalizePersistedState(raw, fallback(), 100)!.state
+  expect(restored.settings.profiles[0].provider).toBe('custom-new-api-2')
+  expect(restored.previousPresetConfig?.profiles[0].provider).toBe('custom-new-api-2')
+  expect(restored.dismissedPresetProviderIds).toEqual(['custom-new-api-2', 'other'])
+  expect(restored.pendingTaskProviderMigration).toEqual({ providers: { 'new-api': 'custom-new-api-2' } })
+  const persisted = createPersistedState(restored)
+  expect(normalizePersistedState(persisted, fallback(), 200)?.state.pendingTaskProviderMigration).toEqual(restored.pendingTaskProviderMigration)
+  expect(normalizePersistedState({ settings: { profiles: [{ provider: 'new-api' }] } }, fallback())?.state.pendingTaskProviderMigration).toBeUndefined()
 })

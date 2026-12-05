@@ -13,7 +13,6 @@ use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::State;
 use tokio::sync::watch;
 
-use crate::files::header;
 use crate::proxy::{Proxy, Route};
 
 const CANCELED: &str = "请求已取消";
@@ -143,7 +142,7 @@ fn send_error(err: &reqwest::Error, proxied: bool) -> String {
         kind,
         Some(ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)
     ) {
-        // 此文案与下一条、兜底文案被 store.ts 的 getApiRequestNetworkErrorHint 按开头匹配，修改需同步
+        // 此文案与下一条、兜底文案被 store/helpers.ts 的 getApiRequestNetworkErrorHint 按开头匹配，修改需同步
         "连接被服务器重置"
     } else if lower.contains("connection closed before message completed") {
         "服务器未返回响应就关闭了连接"
@@ -152,7 +151,7 @@ fn send_error(err: &reqwest::Error, proxied: bool) -> String {
     } else if err.is_redirect() {
         "重定向次数过多"
     } else {
-        // 前端按开头匹配此文案，只对它追加“请求立即失败”提示，修改需同步 store.ts
+        // 前端按开头匹配此文案，只对它追加“请求立即失败”提示，修改需同步 store/helpers.ts
         return format!("无法连接到服务器。{}", detail.note(true));
     };
     format!("{reason}。{}", detail.note(false))
@@ -219,7 +218,7 @@ pub async fn http_send(
     state: State<'_, Requests>,
     proxy: State<'_, Proxy>,
 ) -> Result<Head, String> {
-    let meta = percent_encoding::percent_decode_str(header(&request, "x-meta"))
+    let meta = percent_encoding::percent_decode_str(crate::ipc_header(&request, "x-meta"))
         .decode_utf8()
         .map_err(|_| "请求参数不是合法的 UTF-8".to_string())?;
     let meta: Meta = serde_json::from_str(&meta).map_err(|err| format!("请求参数不合法：{err}"))?;

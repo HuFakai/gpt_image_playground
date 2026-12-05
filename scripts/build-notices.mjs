@@ -1,6 +1,6 @@
 // 生成第三方许可清单 src/assets/third-party-notices.txt（npm run notices），由「设置 → 关于 → 第三方许可」弹窗显示。
 // 生成结果提交进仓库，Web 版构建不需要 cargo-about；Rust 或前端依赖变化后重新运行并提交。
-// 内容：third-party-licenses/ 中的字体许可，cargo-about 汇总的 Rust 依赖（配置见 src-tauri/about.toml，Windows 目标的普通与构建依赖），
+// 内容：third-party-licenses/ 中的随附资源许可，cargo-about 汇总的 Rust 依赖（配置见 src-tauri/about.toml，Windows 目标的普通与构建依赖），
 // 以及 npm ls --omit=dev 列出的前端依赖。
 // 需要 cargo-about：cargo install cargo-about --version 0.9.2 --locked --features cli
 import { execFileSync, execSync } from 'node:child_process'
@@ -74,7 +74,7 @@ const npm = new Map()
 const walk = (deps) => {
   for (const [name, d] of Object.entries(deps ?? {})) {
     // 未安装的可选 peer 依赖没有版本，不随程序分发
-    if (!d.version || npm.has(`${name} ${d.version}`)) continue
+    if (!d.version || d.extraneous || npm.has(`${name} ${d.version}`)) continue
     const files = d.path && existsSync(d.path)
       ? readdirSync(d.path).filter((f) => /^(licen[cs]e|copying)([-_.].*)?$/i.test(f) && !/\.spdx$/i.test(f)).sort()
       : []

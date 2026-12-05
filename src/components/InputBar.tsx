@@ -1,51 +1,21 @@
 import { useRef, useEffect, useCallback, useState, useMemo, useLayoutEffect } from 'react'
-import { createPortal } from 'react-dom'
-import { deleteFavoriteCollection, useStore, submitTask, submitAgentMessage, stopAgentResponse, stopBatchPrompts, addImageFromFile, removeMultipleTasks, taskMatchesFilterStatus, taskMatchesSearchQuery } from '../store'
-import { DEFAULT_PARAMS, MAX_INPUT_IMAGES, type TaskRecord } from '../types'
-import { getActiveAgentRounds } from '../lib/agentConversationState'
-import { createSettingsForApiProfile, getCustomProviderDefinition, getActiveApiProfile, getAgentImageApiProfile, resolveApiProfileModel, normalizeSettings } from '../lib/apiProfiles'
-import { getImageModelFamily, isVectorOrAnimatedFormat } from '../lib/imageModels'
-import { getImageSearchSupport, getImageThinkingSupport } from '../lib/imageSearch'
-import { isGrokImageProfile } from '../lib/grok'
-import { isAgnesImageProfile } from '../lib/agnes'
-import { getModelPickerOptions, getModelPickerSettingsPatch } from '../lib/modelPicker'
-import { ensureImageCached, getCachedImage } from '../lib/imageCache'
-import { toReferenceImage } from '../lib/inputImages'
+import { useStore, submitTask, submitAgentMessage, stopAgentResponse } from '../store'
+import { getInputImageProfile, resolveImageSpec } from '../domain/image'
+import { createSettingsForApiProfile, getActiveApiProfile, getAgentImageApiProfile } from '../store/settingsSchema'
+import { getApiProfileModelGroups } from '../providers/profileConfig'
+import { getInputImageUrls } from '../lib/inputImages'
 import { splitBatchPrompts } from '../lib/batchPrompts'
-import { DEFAULT_FAL_IMAGE_SIZE, getChangedParams, getOutputImageLimitForSettings, getParamDisabledReasons, normalizeParamsForSettings, supportsTransparentOutput } from '../lib/paramCompatibility'
-import { getAtImageQuery, getImageComments, getImageMentionLabel, getPromptIndexFromVisibleIndex, getPromptMentionParts, imageMentionMatches, insertImageMentionAtVisibleRange, insertTextMentionAtVisibleRange, isCursorInSelectedImageMention, stripImageMentionMarkers } from '../lib/promptImageMentions'
-import { normalizeCodexCliImageSize, normalizeImageSize } from '../lib/size'
-import { createMaskPreviewDataUrl } from '../lib/canvasImage'
-import { getSafeBoundingClientRect } from '../lib/domRect'
 import { suppressGlobalClicks } from '../lib/clickSuppression'
-import { collectAgentRoundOutputImageSlots } from '../lib/agentImageReferences'
-import { ALL_FAVORITES_COLLECTION_ID, getTaskFavoriteCollectionIds } from '../lib/favoriteState'
-import { getContentEditableCursor, getContentEditablePlainText, getContentEditableSelection, getMentionTagHtml, setContentEditableCursor, setContentEditableSelection, syncMentionTagSelection } from '../lib/contentEditableMentions'
-import { useHintTooltip } from '../hooks/useHintTooltip'
-import { useVisibleTasks } from '../hooks/usePrivacyMode'
-import { downloadImageEntriesAsZip, downloadImageIds, formatExportFileTime, getDownloadErrorMessage, getTaskOutputImageZipEntries, withSaveLocation } from '../lib/downloadImages'
-import { pickSaveDir } from '../lib/saveFile'
-import { isTauri } from '../lib/platform'
-import type { SelectOption } from './Select'
 import SizePickerModal from './SizePickerModal'
-import { CloseIcon, CollapseIcon, ExpandIcon, LinkIcon, SketchIcon } from './icons'
-import { CommentBadge } from './CommentMarks'
+import { ImportIcon, LinkIcon, PlusIcon, SketchIcon } from './icons'
 import AddImageUrlsModal from './input/addImageUrlsModal'
 import ButtonTooltip from './input/buttonTooltip'
 import DragUploadOverlay from './input/dragUploadOverlay'
 import InputBatchBars from './input/inputBatchBars'
 import InputParamsPanel from './input/inputParamsPanel'
-import MarkupOverlay from './input/markupOverlay'
-
-function getFavoriteCollectionTasksForBatch(collectionId: string, tasks: TaskRecord[], defaultFavoriteCollectionId: string | null) {
-  const favoriteTasks = tasks.filter((task) => task.isFavorite)
-  if (collectionId === ALL_FAVORITES_COLLECTION_ID) return favoriteTasks
-  return favoriteTasks.filter((task) => getTaskFavoriteCollectionIds(task, defaultFavoriteCollectionId).includes(collectionId))
-}
-
-function delay(ms: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms))
-}
+import PromptMentionEditor, { type PromptMentionEditorHandle } from './input/PromptMentionEditor'
+import ReferenceImageStrip from './input/ReferenceImageStrip'
+import { useImageUpload } from './input/useImageUpload'
 
 function useIsMobile() {
   const [isMobile, setIsMobile] = useState(window.innerWidth < 640)
@@ -57,52 +27,12 @@ function useIsMobile() {
   return isMobile
 }
 
-type AtImageOption =
-  | { type: 'input'; key: string; label: string; imageId: string; dataUrl: string; imageIndex: number }
-  | { type: 'agent-output'; key: string; label: string; imageId: string; insertText: string }
-
-function agentImageMentionMatches(query: string, label: string) {
-  const normalized = query.trim().toLowerCase()
-  if (!normalized) return true
-  const normalizedLabel = label.toLowerCase()
-  return normalizedLabel.includes(normalized) || normalizedLabel.replace(/^@/, '').includes(normalized)
-}
-
-function AtImageOptionThumb({ option }: { option: AtImageOption }) {
-  const [src, setSrc] = useState(option.type === 'input' ? option.dataUrl : getCachedImage(option.imageId) || '')
-
-  useEffect(() => {
-    if (option.type === 'input') {
-      setSrc(option.dataUrl)
-      return
-    }
-
-    let cancelled = false
-    setSrc(getCachedImage(option.imageId) || '')
-    ensureImageCached(option.imageId).then((url) => {
-      if (!cancelled && url) setSrc(url)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [option])
-
-  return (
-    <span className="h-9 w-9 shrink-0 overflow-hidden rounded-lg border border-gray-200/70 bg-gray-100 dark:border-white/[0.08] dark:bg-white/[0.04]">
-      {src && <img src={src} className="h-full w-full object-cover" alt="" />}
-    </span>
-  )
-}
-
 export default function InputBar() {
   const prompt = useStore((s) => s.prompt)
   const appMode = useStore((s) => s.appMode)
-  const setPrompt = useStore((s) => s.setPrompt)
   const inputImages = useStore((s) => s.inputImages)
-  const addInputImage = useStore((s) => s.addInputImage)
+  const imageSourceUrls = useStore((s) => s.imageSourceUrls)
   const setSketchBoard = useStore((s) => s.setSketchBoard)
-  const removeInputImage = useStore((s) => s.removeInputImage)
-  const clearInputImages = useStore((s) => s.clearInputImages)
   const params = useStore((s) => s.params)
   const setParams = useStore((s) => s.setParams)
   const setSettings = useStore((s) => s.setSettings)
@@ -111,276 +41,27 @@ export default function InputBar() {
   const reusedTaskApiProfileId = useStore((s) => s.reusedTaskApiProfileId)
   const reusedTaskApiModel = useStore((s) => s.reusedTaskApiModel)
   const setReusedTaskApiModel = useStore((s) => s.setReusedTaskApiModel)
-  const setReusedTaskApiProfile = useStore((s) => s.setReusedTaskApiProfile)
   const setShowSettings = useStore((s) => s.setShowSettings)
-  const setLightboxImageId = useStore((s) => s.setLightboxImageId)
-  const showToast = useStore((s) => s.showToast)
-  const setConfirmDialog = useStore((s) => s.setConfirmDialog)
-  const selectedTaskIds = useStore((s) => s.selectedTaskIds)
-  const setSelectedTaskIds = useStore((s) => s.setSelectedTaskIds)
-  const clearSelection = useStore((s) => s.clearSelection)
-  const selectedFavoriteCollectionIds = useStore((s) => s.selectedFavoriteCollectionIds)
-  const setSelectedFavoriteCollectionIds = useStore((s) => s.setSelectedFavoriteCollectionIds)
-  const clearFavoriteCollectionSelection = useStore((s) => s.clearFavoriteCollectionSelection)
-  const tasks = useVisibleTasks()
-  const favoriteCollections = useStore((s) => s.favoriteCollections)
-  const defaultFavoriteCollectionId = useStore((s) => s.defaultFavoriteCollectionId)
   const agentConversations = useStore((s) => s.agentConversations)
   const activeAgentConversationId = useStore((s) => s.activeAgentConversationId)
-  const filterStatus = useStore((s) => s.filterStatus)
-  const filterFavorite = useStore((s) => s.filterFavorite)
-  const activeFavoriteCollectionId = useStore((s) => s.activeFavoriteCollectionId)
-  const openFavoritePicker = useStore((s) => s.openFavoritePicker)
-  const privacyMode = useStore((s) => Boolean(s.privacyMode))
-  const searchQuery = useStore((s) => s.searchQuery)
-
-  const filteredTasks = useMemo(() => {
-    const sorted = [...tasks].sort((a, b) => b.createdAt - a.createdAt)
-    const q = searchQuery.trim().toLowerCase()
-    
-    return sorted.filter((t) => {
-      if (filterFavorite) {
-        if (!t.isFavorite) return false
-        if (activeFavoriteCollectionId && activeFavoriteCollectionId !== ALL_FAVORITES_COLLECTION_ID && !getTaskFavoriteCollectionIds(t, defaultFavoriteCollectionId).includes(activeFavoriteCollectionId)) return false
-      }
-      if (!taskMatchesFilterStatus(t, filterStatus)) return false
-      return taskMatchesSearchQuery(t, q)
-    })
-  }, [tasks, searchQuery, filterStatus, filterFavorite, activeFavoriteCollectionId, defaultFavoriteCollectionId])
-
-  const inCollectionOverview = filterFavorite && !activeFavoriteCollectionId
-
-  const favoriteCollectionCards = useMemo(() => {
-    return [
-      {
-        id: ALL_FAVORITES_COLLECTION_ID,
-        name: '全部',
-        tasks: getFavoriteCollectionTasksForBatch(ALL_FAVORITES_COLLECTION_ID, tasks, defaultFavoriteCollectionId),
-      },
-      ...favoriteCollections.map((collection) => ({
-        id: collection.id,
-        name: collection.name,
-        collection,
-        tasks: getFavoriteCollectionTasksForBatch(collection.id, tasks, defaultFavoriteCollectionId),
-      })),
-    ]
-  }, [defaultFavoriteCollectionId, favoriteCollections, tasks])
-
-  const filteredFavoriteCollectionCards = useMemo(() => {
-    if (!searchQuery.trim()) return favoriteCollectionCards
-    const lowerQuery = searchQuery.toLowerCase()
-    return favoriteCollectionCards.filter((collection) => collection.name.toLowerCase().includes(lowerQuery))
-  }, [favoriteCollectionCards, searchQuery])
-
-  const handleSelectAllVisibleTasks = useCallback(() => {
-    setSelectedTaskIds(filteredTasks.map((task) => task.id))
-  }, [filteredTasks, setSelectedTaskIds])
-
-  const handleInvertVisibleTasks = useCallback(() => {
-    const visibleIds = new Set(filteredTasks.map((task) => task.id))
-    setSelectedTaskIds((current) => {
-      const currentSet = new Set(current)
-      const next = current.filter((id) => !visibleIds.has(id))
-      filteredTasks.forEach((task) => {
-        if (!currentSet.has(task.id)) next.push(task.id)
-      })
-      return next
-    })
-  }, [filteredTasks, setSelectedTaskIds])
-
-  const handleSelectAllVisibleFavoriteCollections = useCallback(() => {
-    setSelectedFavoriteCollectionIds(filteredFavoriteCollectionCards.map((collection) => collection.id))
-  }, [filteredFavoriteCollectionCards, setSelectedFavoriteCollectionIds])
-
-  const handleInvertVisibleFavoriteCollections = useCallback(() => {
-    const visibleIds = new Set(filteredFavoriteCollectionCards.map((collection) => collection.id))
-    setSelectedFavoriteCollectionIds((current) => {
-      const currentSet = new Set(current)
-      const next = current.filter((id) => !visibleIds.has(id))
-      filteredFavoriteCollectionCards.forEach((collection) => {
-        if (!currentSet.has(collection.id)) next.push(collection.id)
-      })
-      return next
-    })
-  }, [filteredFavoriteCollectionCards, setSelectedFavoriteCollectionIds])
-
-  const handleToggleFavorite = useCallback(() => {
-    openFavoritePicker(selectedTaskIds)
-  }, [openFavoritePicker, selectedTaskIds])
-
-  const handleDeleteSelected = useCallback(() => {
-    setConfirmDialog({
-      title: '批量删除',
-      message: `确定要删除选中的 ${selectedTaskIds.length} 个任务吗？`,
-      action: () => {
-        removeMultipleTasks(selectedTaskIds)
-      },
-    })
-  }, [selectedTaskIds, setConfirmDialog])
-
-  const handleDownloadSelected = useCallback(async () => {
-    const selectedTasks = tasks.filter((t) => selectedTaskIds.includes(t.id))
-    const imageIds = selectedTasks.flatMap(t => t.outputImages || [])
-    if (imageIds.length === 0) {
-      showToast('选中的任务没有图片', 'info')
-      return
-    }
-
-    try {
-      const timeStr = formatExportFileTime(new Date())
-      const fileNameBase = `batch-${timeStr}`
-      const result = settings.zipDownloadRoutes.includes('task-selection')
-        ? await downloadImageEntriesAsZip(getTaskOutputImageZipEntries(selectedTasks), fileNameBase)
-        : await downloadImageIds(imageIds, fileNameBase)
-      if (result.canceled) return
-
-      if (result.successCount === 0) {
-        showToast(getDownloadErrorMessage(result.error), 'error')
-      } else if (result.failCount > 0) {
-        showToast(`部分下载失败：成功 ${result.successCount}，失败 ${result.failCount}`, 'error')
-      } else {
-        showToast(withSaveLocation(result.successCount > 1 ? `下载成功：${result.successCount} 张图片` : '下载成功', result.location), 'success')
-      }
-    } catch (err) {
-      console.error(err)
-      showToast(getDownloadErrorMessage(err), 'error')
-    }
-    clearSelection()
-  }, [tasks, selectedTaskIds, settings.zipDownloadRoutes, showToast, clearSelection])
-
-  const handleDownloadSelectedFavoriteCollections = useCallback(async () => {
-    const selectedIdSet = new Set(selectedFavoriteCollectionIds)
-    const selectedCollections = favoriteCollectionCards.filter((collection) => selectedIdSet.has(collection.id))
-    if (selectedCollections.length === 0) return
-
-    let successCount = 0
-    let failCount = 0
-    let downloadedCollectionCount = 0
-    let location: string | undefined
-    let error: string | undefined
-    const useZipDownload = settings.zipDownloadRoutes.includes('favorite-collection-selection')
-    const timeStr = formatExportFileTime(new Date())
-
-    try {
-      // 客户端选中多个收藏夹时只选择一次目录，避免每个收藏夹各弹一次对话框
-      const dir = isTauri && selectedCollections.length > 1 ? await pickSaveDir() : null
-      if (isTauri && selectedCollections.length > 1 && !dir) return
-      for (const collection of selectedCollections) {
-        const entries = getTaskOutputImageZipEntries(collection.tasks)
-        if (entries.length === 0) continue
-        const zipName = collection.id === ALL_FAVORITES_COLLECTION_ID
-          ? `favorites-all-${timeStr}`
-          : `favorites-${collection.name}-${timeStr}`
-        const result = useZipDownload
-          ? await downloadImageEntriesAsZip(entries, zipName, dir)
-          : await downloadImageIds(entries.map((entry) => entry.imageId), zipName, dir)
-        if (result.canceled) return
-        successCount += result.successCount
-        failCount += result.failCount
-        location = dir?.path ?? result.location ?? location
-        error = result.error ?? error
-        if (result.successCount > 0) downloadedCollectionCount++
-        if (selectedCollections.length > 1 && !dir) await delay(100)
-      }
-
-      if (successCount === 0 && failCount > 0) {
-        showToast(getDownloadErrorMessage(error), 'error')
-      } else if (successCount === 0) {
-        showToast('选中的收藏夹没有图片', 'info')
-      } else if (failCount > 0) {
-        showToast(`部分下载失败：成功 ${successCount}，失败 ${failCount}`, 'error')
-      } else {
-        showToast(withSaveLocation(useZipDownload && downloadedCollectionCount > 1 ? `下载成功：${downloadedCollectionCount} 个压缩包，${successCount} 张图片` : `下载成功：${successCount} 张图片`, location), 'success')
-      }
-    } catch (err) {
-      console.error(err)
-      showToast(getDownloadErrorMessage(err), 'error')
-    }
-    clearFavoriteCollectionSelection()
-  }, [clearFavoriteCollectionSelection, favoriteCollectionCards, selectedFavoriteCollectionIds, settings.zipDownloadRoutes, showToast])
-
-  const handleDeleteSelectedFavoriteCollections = useCallback(() => {
-    const selectedIdSet = new Set(selectedFavoriteCollectionIds)
-    const selectedCollections = favoriteCollections.filter((collection) => selectedIdSet.has(collection.id))
-    if (selectedCollections.length === 0) {
-      showToast('没有可删除的收藏夹', 'info')
-      return
-    }
-    if (favoriteCollections.length - selectedCollections.length < 1) {
-      showToast('至少保留一个收藏夹', 'error')
-      return
-    }
-
-    const selectedCollectionIds = new Set(selectedCollections.map((collection) => collection.id))
-    const imageCount = new Set(
-      tasks
-        .filter((task) => getTaskFavoriteCollectionIds(task, defaultFavoriteCollectionId).some((id) => selectedCollectionIds.has(id)))
-        .flatMap((task) => task.outputImages || []),
-    ).size
-    setConfirmDialog({
-      title: '批量删除收藏夹',
-      message: `确定要删除选中的 ${selectedCollections.length} 个收藏夹吗？`,
-      checkbox: imageCount > 0
-        ? {
-            label: `同时删除收藏夹中的图片（${imageCount} 张）`,
-            tone: 'danger',
-          }
-        : undefined,
-      action: async (deleteImages = false) => {
-        for (const collection of selectedCollections) {
-          await deleteFavoriteCollection(collection.id, deleteImages)
-        }
-        clearFavoriteCollectionSelection()
-      },
-    })
-  }, [clearFavoriteCollectionSelection, defaultFavoriteCollectionId, favoriteCollections, selectedFavoriteCollectionIds, setConfirmDialog, showToast, tasks])
-
   const maskDraft = useStore((s) => s.maskDraft)
-  const moveInputImage = useStore((s) => s.moveInputImage)
-
   const fileInputRef = useRef<HTMLInputElement>(null)
   const cameraInputRef = useRef<HTMLInputElement>(null)
-  const textareaRef = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const imagesRef = useRef<HTMLDivElement>(null)
-  const prevHeightRef = useRef(42)
-
-  const [isDragging, setIsDragging] = useState(false)
-  const [isSingleLine, setIsSingleLine] = useState(true)
+  const editorRef = useRef<PromptMentionEditorHandle>(null)
+  const { isDragging, handleFileUpload } = useImageUpload()
   const [promptExpanded, setPromptExpanded] = useState(false)
   const [promptExpandedTop, setPromptExpandedTop] = useState(0)
-  const [promptCanExpand, setPromptCanExpand] = useState(false)
-  const [clearPromptHover, setClearPromptHover] = useState(false)
-  const [expandPromptHover, setExpandPromptHover] = useState(false)
   const [submitHover, setSubmitHover] = useState(false)
   const [attachHover, setAttachHover] = useState(false)
-  const [imageHintId, setImageHintId] = useState<string | null>(null)
   const [mobileCollapsed, setMobileCollapsed] = useState(false)
   const [showSizePicker, setShowSizePicker] = useState(false)
   const [showUploadMenu, setShowUploadMenu] = useState(false)
   const [showAddImageUrls, setShowAddImageUrls] = useState(false)
-  const [maskPreviewUrl, setMaskPreviewUrl] = useState('')
-  const [imageDragIndex, setImageDragIndex] = useState<number | null>(null)
-  const [imageDragOverIndex, setImageDragOverIndex] = useState<number | null>(null)
-  const [atImageMenuIndex, setAtImageMenuIndex] = useState(0)
-  const [atImageMenuDismissed, setAtImageMenuDismissed] = useState(false)
-  const [touchDragPreview, setTouchDragPreview] = useState<{ src: string; x: number; y: number } | null>(null)
   const handleRef = useRef<HTMLDivElement>(null)
   const dragTouchRef = useRef({ startY: 0, moved: false })
   const suppressHandleClickUntilRef = useRef(0)
-  const imageDragIndexRef = useRef<number | null>(null)
-  const imageTouchDragRef = useRef({ index: null as number | null, startX: 0, startY: 0, moved: false })
-  const imageDragOverIndexRef = useRef<number | null>(null)
-  const imageDragPreviewRef = useRef<HTMLElement | null>(null)
-  const suppressImageClickRef = useRef(false)
-  const isUserInputRef = useRef(false)
-  const isComposingRef = useRef(false)
-  const imageHintLockedRef = useRef(false)
-  const imageHintReleaseRef = useRef<(() => void) | null>(null)
-  const [cursorPos, setCursorPos] = useState(0)
-  const [menuLeft, setMenuLeft] = useState(0)
-  const showPromptExpand = promptExpanded || promptCanExpand
-
   const updateInputBarClearance = useCallback(() => {
     const bar = cardRef.current?.closest<HTMLElement>('[data-input-bar]')
     if (!bar) return
@@ -432,13 +113,6 @@ export default function InputBar() {
       header.removeEventListener('transitionend', updateTop)
     }
   }, [promptExpanded])
-  const imageHintTimerRef = useRef<number | null>(null)
-  const [outputCompressionInput, setOutputCompressionInput] = useState(
-    params.output_compression == null ? '' : String(params.output_compression),
-  )
-  const [nInput, setNInput] = useState(String(params.n))
-  const [nInputFocused, setNInputFocused] = useState(false)
-  const dragCounter = useRef(0)
   const isMobile = useIsMobile()
 
   const settingsActiveProfile = useMemo(() => getActiveApiProfile(settings), [settings])
@@ -447,25 +121,37 @@ export default function InputBar() {
       ? getAgentImageApiProfile(settings) ?? settingsActiveProfile
       : settingsActiveProfile
   ), [appMode, settings, settingsActiveProfile])
-  const activeProfile = useMemo(() => {
-    const reusedProfile = appMode !== 'agent' && settings.reuseTaskApiProfileTemporarily && reusedTaskApiProfileId
-      ? settings.profiles.find((profile) => profile.id === reusedTaskApiProfileId)
-      : undefined
-    return reusedProfile ? resolveApiProfileModel(reusedProfile, reusedTaskApiModel ?? undefined, getCustomProviderDefinition(settings, reusedProfile.provider)) : currentActiveProfile
-  }, [appMode, currentActiveProfile, reusedTaskApiModel, reusedTaskApiProfileId, settings])
+  const activeProfile = useMemo(() => getInputImageProfile({ settings, appMode, reusedTaskApiProfileId, reusedTaskApiModel }), [settings, appMode, reusedTaskApiProfileId, reusedTaskApiModel])
   const isTemporarilyReusedProfile = activeProfile.id !== currentActiveProfile.id
-  const modelOptions = useMemo(() => getModelPickerOptions(settings, activeProfile, appMode), [settings, activeProfile, appMode])
-  const handleModelChange = useCallback((value: string) => {
-    const option = modelOptions.find((item) => item.value === value)
-    if (!option) return
+  // 首页可选择其他勾选了展示在输入框模型列表中的配置；Agent 和临时复用其他配置时只列出当前配置
+  const canSwitchProfile = appMode === 'gallery' && !isTemporarilyReusedProfile
+  const visibleModelGroups = useMemo(() => (
+    getApiProfileModelGroups(settings, activeProfile.id, canSwitchProfile)
+  ), [settings, activeProfile.id, canSwitchProfile])
+  const handleModelChange = useCallback((model: string) => {
     // 临时复用其他配置时只切换本次复用的模型，不改动该配置记住的选择
-    if (isTemporarilyReusedProfile && option.profileId === activeProfile.id) {
-      setReusedTaskApiModel(option.model)
+    if (isTemporarilyReusedProfile) {
+      setReusedTaskApiModel(model)
       return
     }
-    setReusedTaskApiProfile(null)
-    setSettings(getModelPickerSettingsPatch(settings, option.profileId, option.model, appMode))
-  }, [activeProfile.id, appMode, isTemporarilyReusedProfile, modelOptions, setReusedTaskApiModel, setReusedTaskApiProfile, setSettings, settings])
+    setSettings({
+      profiles: settings.profiles.map((profile) => profile.id === activeProfile.id ? { ...profile, selectedModel: model } : profile),
+    })
+  }, [activeProfile.id, isTemporarilyReusedProfile, setReusedTaskApiModel, setSettings, settings.profiles])
+  const handleModelPick = useCallback((profileId: string, model: string) => {
+    if (!canSwitchProfile || profileId === activeProfile.id) {
+      handleModelChange(model)
+      return
+    }
+    // 切换配置时一并记住该配置选中的模型
+    setSettings({
+      activeProfileId: profileId,
+      profiles: settings.profiles.map((profile) => profile.id === profileId ? { ...profile, selectedModel: model } : profile),
+    })
+  }, [activeProfile.id, canSwitchProfile, handleModelChange, setSettings, settings.profiles])
+  const openApiSettings = useCallback(() => {
+    setShowSettings(true, 'api')
+  }, [setShowSettings])
   const activeAgentConversation = appMode === 'agent'
     ? agentConversations.find((conversation) => conversation.id === activeAgentConversationId) ?? null
     : null
@@ -474,7 +160,16 @@ export default function InputBar() {
   const hasSubmitApiConfig = Boolean(activeProfile.apiKey)
   // 批量进行中暂停画廊和 Agent 的提交，需等待完成或停止后再提交
   const batchRunning = Boolean(batchProgress)
-  const canSubmit = Boolean(prompt.trim() && hasSubmitApiConfig && !activeAgentIsRunning && !batchRunning)
+  const hasMask = Boolean(maskDraft)
+  const imageSpec = useMemo(() => resolveImageSpec(effectiveSettings, activeProfile, params, {
+    inputImageCount: inputImages.length, inputImageUrls: appMode === 'gallery' ? getInputImageUrls(inputImages, imageSourceUrls) : undefined, hasMask, agent: appMode === 'agent', formatPolicy: 'draft',
+  }), [effectiveSettings, activeProfile, params, inputImages, imageSourceUrls, hasMask, appMode])
+  const maskDisabledReason = maskDraft ? imageSpec.output.maskDisabledReason : undefined
+  const loadingImages = inputImages.some((img) => !img.dataUrl)
+  const inputImageLimit = imageSpec.output.inputImageLimit
+  const inputLimitHint = inputImageLimit === 0
+    ? `${params.output_format.toUpperCase()} 输出不支持参考图，请移除参考图或切换格式`
+    : `超出当前模型的 ${inputImageLimit} 张参考图上限，请移除超限图片或切换模型后提交`
   const batchEnabled = appMode === 'gallery' && settings.showBatchPrompt && settings.batchPromptEnabled
   // 批量进行中始终在画廊显示入口，以便查看进度和停止
   const showBatch = appMode === 'gallery' && (settings.showBatchPrompt || batchRunning)
@@ -484,13 +179,13 @@ export default function InputBar() {
     : hasSubmitApiConfig
     ? maskDraft ? '遮罩编辑' : batchEnabled ? `批量生成 ${batchPromptCount} 条` : '生成图像'
     : '请先配置 API'
-  const submitTooltipText = activeAgentIsRunning
-    ? '停止生成'
-    : !hasSubmitApiConfig
-    ? '尚未完成 API 配置，请在右上角设置中进行'
-    : appMode === 'agent'
-    ? '画廊批量任务进行中，请等待完成或回到画廊停止后再提交'
-    : '批量任务进行中，请等待完成或停止后再提交'
+  const submitDisabledReason = imageSpec.error ?? (!hasSubmitApiConfig ? '尚未完成 API 配置，请在右上角设置中进行'
+    : loadingImages ? '正在读取参考图'
+    : !batchRunning ? ''
+    : appMode === 'agent' ? '画廊批量任务进行中，请等待完成或回到画廊停止后再提交' : '批量任务进行中，请等待完成或停止后再提交')
+  const canSubmit = Boolean(prompt.trim() && !activeAgentIsRunning && !submitDisabledReason)
+  const submitTooltipText = activeAgentIsRunning ? '停止生成' : submitDisabledReason
+  const showSubmitTooltip = submitHover && Boolean(submitTooltipText)
   const promptPlaceholder = batchEnabled
     ? '每条提示词之间空两行分隔，可输入 @ 来指定参考图...'
     : '描述你想生成的图片，可输入 @ 来指定参考图...'
@@ -504,690 +199,14 @@ export default function InputBar() {
   const stopActiveAgentResponse = useCallback(() => {
     stopAgentResponse(activeAgentConversationId)
   }, [activeAgentConversationId])
-  const syncPromptFromContentEditable = useCallback(() => {
-    const el = textareaRef.current
-    if (!el) return
-    isUserInputRef.current = true
-    const range = getContentEditableSelection(el)
-    setCursorPos(range.start)
-    syncMentionTagSelection(el)
-    setPrompt(getContentEditablePlainText(el))
-  }, [setPrompt])
-  const activeProvider = activeProfile.provider
-  const isFalProvider = activeProvider === 'fal'
-  const isGrokProvider = isGrokImageProfile(activeProfile)
-  const isAgnesProvider = isAgnesImageProfile(activeProfile)
-  const agentAutoImageCount = appMode === 'agent'
-  const moderationDisabled = isFalProvider || isGrokProvider || isAgnesProvider
-  // Agent 只用位图，SVG 和 GIF 在提交时换成 PNG，参数面板按实际发送的格式显示
-  const panelParams = appMode === 'agent' && isVectorOrAnimatedFormat(params.output_format)
-    ? { ...params, output_format: 'png' as const }
-    : params
-  const transparentOutputAvailable = appMode === 'gallery'
-  const showTransparentOutputControl = transparentOutputAvailable && supportsTransparentOutput(effectiveSettings, activeProfile, params.output_format)
-  const transparentOutputEnabled = transparentOutputAvailable && showTransparentOutputControl && params.transparent_output
-  const compressionDisabled = panelParams.output_format === 'png' || isVectorOrAnimatedFormat(panelParams.output_format) || isFalProvider || isGrokProvider || isAgnesProvider
-  // 不可用的参数和格式仍然显示，置灰并说明原因
-  const disabledReasons = getParamDisabledReasons(activeProfile, { hasInputImages: inputImages.length > 0, agent: appMode === 'agent' })
-  const outputImageLimit = getOutputImageLimitForSettings(effectiveSettings)
-  const nDraftValue = Number(nInput)
-  const effectiveNValue = Number.isNaN(nDraftValue) ? params.n : nDraftValue
-  const streamConcurrentByN = activeProfile.provider === 'openai' && !getImageModelFamily(activeProfile) && activeProfile.streamImages === true && !agentAutoImageCount && effectiveNValue > 1
-  const nLimitHintText = agentAutoImageCount
-    ? 'Agent 模式下数量由模型根据提示词自动决定'
-    : `最大请求数量为 ${outputImageLimit}`
-  const displaySize = disabledReasons.autoSize && params.size === 'auto'
-    ? DEFAULT_FAL_IMAGE_SIZE
-    : (isAgnesProvider ? params.size : activeProfile.codexCli ? normalizeCodexCliImageSize(params.size) : normalizeImageSize(params.size)) || DEFAULT_PARAMS.size
+  const sizeOptions = imageSpec.controls.size.options
+  const autoSizeReason = imageSpec.sizePolicy.mode === 'seedream' && sizeOptions?.slice(1).some((option) => !option.disabledReason)
+    ? undefined : sizeOptions?.[0]?.disabledReason
 
-  const qualityOptions: SelectOption[] = [
-    { label: 'auto', value: 'auto', disabledReason: disabledReasons.autoQuality },
-    { label: 'low', value: 'low' },
-    { label: 'medium', value: 'medium' },
-    { label: 'high', value: 'high' },
-    { label: 'xhigh', value: 'xhigh', disabledReason: disabledReasons.extendedQuality },
-    { label: 'max', value: 'max', disabledReason: disabledReasons.extendedQuality },
-  ]
-  const atImageLimit = inputImages.length >= MAX_INPUT_IMAGES
-  const uploadImageTooltipText = atImageLimit ? `参考图数量已达上限（${MAX_INPUT_IMAGES} 张），无法继续添加` : '添加图片'
-  const transparentOutputHint = useHintTooltip()
-  const handleTransparentOutputMenuOpenChange = useCallback((open: boolean) => {
-    if (open) transparentOutputHint.hide()
-  }, [transparentOutputHint.hide])
-  const compressionHint = useHintTooltip({ enabled: () => compressionDisabled })
-  const moderationHint = useHintTooltip({ enabled: () => moderationDisabled })
-  const complexityHint = useHintTooltip({ enabled: () => Boolean(disabledReasons.complexity) })
-  const sizeHint = useHintTooltip({ enabled: () => Boolean(disabledReasons.autoSize) || activeProfile.codexCli })
-  const qualityHint = useHintTooltip({ enabled: () => activeProfile.codexCli || Boolean(getImageModelFamily(activeProfile)) })
-  const nLimitHint = useHintTooltip({ autoHideMs: 2000 })
-  const streamConcurrentHint = useHintTooltip({ enabled: () => streamConcurrentByN })
-  const maskTargetImage = maskDraft
-    ? inputImages.find((img) => img.id === maskDraft.targetImageId) ?? null
-    : null
-  const referenceImages = maskTargetImage
-    ? inputImages.filter((img) => img.id !== maskTargetImage.id)
-    : inputImages
-  const cursorPosition = cursorPos
-  const visiblePrompt = stripImageMentionMarkers(prompt)
-  const agentOutputImageOptions = useMemo<AtImageOption[]>(() => {
-    if (!activeAgentConversation) return []
-    return getActiveAgentRounds(activeAgentConversation).flatMap((round) =>
-      collectAgentRoundOutputImageSlots(round, tasks).flatMap((imageId, imageIndex) => {
-        if (!imageId) return []
-        const label = `@第${round.index}轮图${imageIndex + 1}`
-        return {
-          type: 'agent-output' as const,
-          key: `agent-output:${round.id}:${imageIndex}:${imageId}`,
-          label,
-          imageId,
-          insertText: label,
-        }
-      }),
-    )
-  }, [activeAgentConversation, tasks])
-  const atImageSourceCount = inputImages.length + agentOutputImageOptions.length
-  const atImageQuery = isCursorInSelectedImageMention(prompt, cursorPosition)
-    ? null
-    : getAtImageQuery(visiblePrompt, cursorPosition, { length: atImageSourceCount })
-  const atImageOptions = atImageQuery
-    ? [
-        ...inputImages
-          .map((img, index) => ({
-            type: 'input',
-            key: `input:${img.id}:${index}`,
-            label: getImageMentionLabel(index),
-            imageId: img.id,
-            dataUrl: img.dataUrl,
-            imageIndex: index,
-          } satisfies AtImageOption))
-          .filter((option) => imageMentionMatches(atImageQuery.query, option.imageIndex)),
-        ...agentOutputImageOptions.filter((option) => agentImageMentionMatches(atImageQuery.query, option.label)),
-      ]
-    : []
-  const showAtImageMenu = !atImageMenuDismissed && atImageOptions.length > 0
-
-
-
-
-
-  const selectAtImageOption = useCallback((option: AtImageOption) => {
-    const el = textareaRef.current
-    const cursor = el ? getContentEditableCursor(el) : prompt.length
-    const query = getAtImageQuery(stripImageMentionMarkers(prompt), cursor, { length: atImageSourceCount })
-    setAtImageMenuDismissed(true)
-    setAtImageMenuIndex(0)
-    if (!query) return
-
-    const mentionText = option.type === 'input' ? getImageMentionLabel(option.imageIndex) : option.insertText
-    const nextCursor = query.start + mentionText.length
-    if (el) {
-      el.focus()
-      setContentEditableSelection(el, query.start, cursor)
-      if (document.execCommand('insertHTML', false, getMentionTagHtml(mentionText))) {
-        setContentEditableCursor(el, nextCursor)
-        syncPromptFromContentEditable()
-        return
-      }
-    }
-
-    const next = option.type === 'input'
-      ? insertImageMentionAtVisibleRange(prompt, query.start, cursor, option.imageIndex)
-      : insertTextMentionAtVisibleRange(prompt, query.start, cursor, option.insertText)
-    isUserInputRef.current = false
-    setPrompt(next.prompt)
-    window.setTimeout(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus()
-        setContentEditableCursor(textareaRef.current, next.cursor)
-      }
-    }, 0)
-  }, [atImageSourceCount, prompt, setPrompt, syncPromptFromContentEditable])
-
-
-
-  const insertPromptTextAtSelection = useCallback((text: string) => {
-    const el = textareaRef.current
-    // 换行文本改用 state 渲染以避免 execCommand 插入 <br>/<div> 导致高度和换行异常
-    if (el && !text.includes('\n')) {
-      el.focus()
-      if (document.execCommand('insertText', false, text)) {
-        syncPromptFromContentEditable()
-        return
-      }
-    }
-
-    const selection = el ? getContentEditableSelection(el) : { start: prompt.length, end: prompt.length }
-    const promptStart = getPromptIndexFromVisibleIndex(prompt, selection.start)
-    const promptEnd = getPromptIndexFromVisibleIndex(prompt, selection.end)
-    const nextPrompt = `${prompt.slice(0, promptStart)}${text}${prompt.slice(promptEnd)}`
-    const nextCursor = selection.start + text.length
-    isUserInputRef.current = false
-    setPrompt(nextPrompt)
-    window.setTimeout(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus()
-        setContentEditableCursor(textareaRef.current, nextCursor)
-      }
-    }, 0)
-  }, [prompt, setPrompt, syncPromptFromContentEditable])
-
-  const handleClearPrompt = useCallback(() => {
-    isUserInputRef.current = false
-    setPrompt('')
-    if (textareaRef.current) {
-      textareaRef.current.innerHTML = ''
-      textareaRef.current.focus()
-    }
-  }, [setPrompt])
-
+  const uploadImageTooltipText = '添加图片'
   useEffect(() => {
-    setOutputCompressionInput(
-      params.output_compression == null ? '' : String(params.output_compression),
-    )
-  }, [params.output_compression])
-
-  useEffect(() => {
-    setNInput(agentAutoImageCount ? 'auto' : String(params.n))
-  }, [agentAutoImageCount, params.n])
-
-  useEffect(() => {
-    const normalizedParams = normalizeParamsForSettings(params, effectiveSettings, { hasInputImages: inputImages.length > 0 })
-    const patch = getChangedParams(params, normalizedParams)
-    // SVG 和 GIF 是画廊的选择，Agent 提交时会自行换成位图，这里不改写，切回画廊后仍然保留
-    if (appMode === 'agent' && isVectorOrAnimatedFormat(params.output_format)) delete patch.output_format
-    if (Object.keys(patch).length) {
-      setParams(patch)
-    }
-  }, [appMode, inputImages.length, params, effectiveSettings, setParams])
-
-  useEffect(() => () => {
-    if (imageHintTimerRef.current != null) {
-      window.clearTimeout(imageHintTimerRef.current)
-    }
-    imageHintReleaseRef.current?.()
-  }, [])
-
-  useEffect(() => {
-    let cancelled = false
-    if (!maskDraft || !maskTargetImage) {
-      setMaskPreviewUrl('')
-      return
-    }
-
-    createMaskPreviewDataUrl(maskTargetImage.dataUrl, maskDraft.maskDataUrl)
-      .then((url) => {
-        if (!cancelled) setMaskPreviewUrl(url)
-      })
-      .catch(() => {
-        if (!cancelled) setMaskPreviewUrl('')
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [maskDraft, maskTargetImage?.id, maskTargetImage?.dataUrl])
-
-  const commitOutputCompression = useCallback(() => {
-    if (outputCompressionInput.trim() === '') {
-      setOutputCompressionInput('')
-      setParams({ output_compression: null })
-      return
-    }
-
-    const nextValue = Number(outputCompressionInput)
-    if (Number.isNaN(nextValue)) {
-      setOutputCompressionInput(params.output_compression == null ? '' : String(params.output_compression))
-      return
-    }
-
-    setOutputCompressionInput(String(nextValue))
-    setParams({ output_compression: nextValue })
-  }, [outputCompressionInput, params.output_compression, setParams])
-
-  const commitN = useCallback(() => {
-    nLimitHint.hide()
-    if (agentAutoImageCount) {
-      setNInput('auto')
-      return
-    }
-    const nextValue = Number(nInput)
-    const normalizedValue =
-      nInput.trim() === '' ? DEFAULT_PARAMS.n : Number.isNaN(nextValue) ? params.n : nextValue
-    const clampedValue = Math.min(outputImageLimit, Math.max(1, normalizedValue))
-    setNInput(String(clampedValue))
-    setParams({ n: clampedValue })
-  }, [agentAutoImageCount, nInput, nLimitHint, outputImageLimit, params.n, setParams])
-
-  const showNLimitHint = useCallback(() => {
-    nLimitHint.show()
-  }, [nLimitHint])
-
-  const hideNLimitHint = useCallback(() => {
-    nLimitHint.hide()
-  }, [nLimitHint])
-
-  const showAgentNHint = useCallback(() => {
-    if (agentAutoImageCount) showNLimitHint()
-  }, [agentAutoImageCount, showNLimitHint])
-
-  const clearAgentNHintTouchTimer = useCallback(() => {
-    nLimitHint.clearTimer()
-  }, [nLimitHint])
-
-  const startAgentNHintTouch = useCallback(() => {
-    if (!agentAutoImageCount) return
-    nLimitHint.startTouch()
-  }, [agentAutoImageCount, nLimitHint])
-
-  const handleNInputChange = useCallback((value: string) => {
-    if (agentAutoImageCount) {
-      setNInput('auto')
-      return
-    }
-    setNInput(value)
-    const nextValue = Number(value)
-    if (!Number.isNaN(nextValue) && nextValue > outputImageLimit) {
-      showNLimitHint()
-    } else {
-      hideNLimitHint()
-    }
-  }, [agentAutoImageCount, hideNLimitHint, outputImageLimit, showNLimitHint])
-
-  const handleNLimitIncreaseAttempt = useCallback((preventDefault: () => void) => {
-    if (agentAutoImageCount) {
-      preventDefault()
-      showNLimitHint()
-      return
-    }
-    const currentValue = Number(nInput)
-    const effectiveValue = Number.isNaN(currentValue) ? params.n : currentValue
-    if (!nInputFocused || effectiveValue < outputImageLimit) return
-
-    preventDefault()
-    showNLimitHint()
-  }, [agentAutoImageCount, nInput, nInputFocused, outputImageLimit, params.n, showNLimitHint])
-
-  const clearImageHintTimer = () => {
-    if (imageHintTimerRef.current != null) {
-      window.clearTimeout(imageHintTimerRef.current)
-      imageHintTimerRef.current = null
-    }
-  }
-
-  const showImageHint = (id: string) => setImageHintId(id)
-
-  const hideImageHint = () => {
-    if (imageHintLockedRef.current) return
-    setImageHintId(null)
-    clearImageHintTimer()
-  }
-
-  const hideLockedImageHint = () => {
-    imageHintLockedRef.current = false
-    imageHintReleaseRef.current?.()
-    imageHintReleaseRef.current = null
-    setImageHintId(null)
-    clearImageHintTimer()
-  }
-
-  const showImageHintUntilRelease = (id: string) => {
-    if (imageHintLockedRef.current) {
-      setImageHintId(id)
-      return
-    }
-    imageHintLockedRef.current = true
-    setImageHintId(id)
-    const release = () => {
-      window.removeEventListener('mouseup', release)
-      window.removeEventListener('pointerup', release)
-      window.removeEventListener('dragend', release)
-      if (imageHintReleaseRef.current === release) {
-        imageHintReleaseRef.current = null
-        imageHintLockedRef.current = false
-        setImageHintId(null)
-        clearImageHintTimer()
-      }
-    }
-    imageHintReleaseRef.current = release
-    window.addEventListener('mouseup', release)
-    window.addEventListener('pointerup', release)
-    window.addEventListener('dragend', release)
-  }
-
-  const handleFiles = async (files: FileList | File[]) => {
-    try {
-      const currentCount = useStore.getState().inputImages.length
-      if (currentCount >= MAX_INPUT_IMAGES) {
-        useStore.getState().showToast(
-          `参考图数量已达上限（${MAX_INPUT_IMAGES} 张），无法继续添加`,
-          'error',
-        )
-        return
-      }
-
-      const remaining = MAX_INPUT_IMAGES - currentCount
-      const accepted = Array.from(files).filter((f) => f.type.startsWith('image/'))
-      const toAdd = accepted.slice(0, remaining)
-      const discarded = accepted.length - toAdd.length
-
-      for (const file of toAdd) {
-        await addImageFromFile(file)
-      }
-
-      if (discarded > 0) {
-        useStore.getState().showToast(
-          `已达上限 ${MAX_INPUT_IMAGES} 张，${discarded} 张图片被丢弃`,
-          'error',
-        )
-      }
-    } catch (err) {
-      useStore.getState().showToast(
-        `图片添加失败：${err instanceof Error ? err.message : String(err)}`,
-        'error',
-      )
-    }
-  }
-
-  const handleFilesRef = useRef(handleFiles)
-  handleFilesRef.current = handleFiles
-
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    await handleFilesRef.current(e.target.files || [])
-    e.target.value = ''
-  }
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    // 兼容某些输入法：用 Enter 确认候选字时会额外派发 Enter keydown，
-    // 组字期间忽略该事件，避免重复插入或误触发提交/换行。
-    if (e.key === 'Enter' && (e.nativeEvent.isComposing || isComposingRef.current || e.nativeEvent.keyCode === 229)) {
-      return
-    }
-
-    if (showAtImageMenu) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        setAtImageMenuIndex((idx) => (idx + 1) % atImageOptions.length)
-        return
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        setAtImageMenuIndex((idx) => (idx - 1 + atImageOptions.length) % atImageOptions.length)
-        return
-      }
-      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
-        e.preventDefault()
-        selectAtImageOption(atImageOptions[atImageMenuIndex] ?? atImageOptions[0])
-        return
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        setAtImageMenuIndex(0)
-        textareaRef.current?.blur()
-        return
-      }
-    }
-
-    // 阻止 contentEditable 默认换行
-    if (e.key === 'Enter') {
-      e.preventDefault()
-
-      const isModifier = e.ctrlKey || e.metaKey
-
-      if (settings.enterSubmit) {
-        if (e.shiftKey) {
-          insertPromptTextAtSelection('\n')
-        } else if (!isModifier) {
-          if (canSubmit) submitCurrentMode()
-        }
-      } else {
-        if (isModifier) {
-          if (canSubmit) submitCurrentMode()
-        } else {
-          insertPromptTextAtSelection('\n')
-        }
-      }
-      return
-    }
-  }
-
-  const handlePromptPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
-    const text = e.clipboardData.getData('text/plain')
-    if (!text) return
-    if (Array.from(e.clipboardData.items).some((item) => item.type.startsWith('image/'))) return
-
-    e.preventDefault()
-    insertPromptTextAtSelection(text.replace(/\r\n?/g, '\n'))
-  }
-
-  const handlePromptCopy = (e: React.ClipboardEvent<HTMLDivElement>) => {
-    const el = textareaRef.current
-    if (!el) return
-
-    const selection = getContentEditableSelection(el)
-    if (selection.start === selection.end) return
-
-    const promptStart = getPromptIndexFromVisibleIndex(prompt, selection.start)
-    const promptEnd = getPromptIndexFromVisibleIndex(prompt, selection.end)
-    const text = stripImageMentionMarkers(prompt.slice(promptStart, promptEnd))
-    const copyText = /^\s*@图\d+\s*$/.test(text) ? text.trim() : text
-
-    e.preventDefault()
-    e.clipboardData.setData('text/plain', copyText)
-  }
-
-  // 粘贴图片
-  useEffect(() => {
-    const handlePaste = (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items
-      if (!items) return
-      const imageFiles: File[] = []
-      for (const item of Array.from(items)) {
-        if (item.type.startsWith('image/')) {
-          const file = item.getAsFile()
-          if (file) imageFiles.push(file)
-        }
-      }
-      if (imageFiles.length > 0) {
-        e.preventDefault()
-        handleFilesRef.current(imageFiles)
-      }
-    }
-    document.addEventListener('paste', handlePaste)
-    return () => document.removeEventListener('paste', handlePaste)
-  }, [])
-
-  // 拖拽图片 - 监听整个页面
-  useEffect(() => {
-    const handleDragEnter = (e: DragEvent) => {
-      e.preventDefault()
-      e.stopPropagation()
-      dragCounter.current++
-      if (e.dataTransfer?.types.includes('Files')) {
-        setIsDragging(true)
-      }
-    }
-
-    const handleDragOver = (e: DragEvent) => {
-      e.preventDefault()
-      e.stopPropagation()
-    }
-
-    const handleDragLeave = (e: DragEvent) => {
-      e.preventDefault()
-      e.stopPropagation()
-      dragCounter.current--
-      if (dragCounter.current === 0) {
-        setIsDragging(false)
-      }
-    }
-
-    const handleDrop = (e: DragEvent) => {
-      e.preventDefault()
-      e.stopPropagation()
-      dragCounter.current = 0
-      setIsDragging(false)
-      const files = e.dataTransfer?.files
-      if (files && files.length > 0) {
-        handleFilesRef.current(files)
-        return
-      }
-
-      const transferredText = e.dataTransfer?.getData('text/plain')
-      
-      const imageIds = transferredText?.startsWith('agent-images:') 
-        ? transferredText.slice('agent-images:'.length).split(',') 
-        : transferredText?.startsWith('agent-image:')
-        ? [transferredText.slice('agent-image:'.length)]
-        : []
-
-      if (imageIds.length > 0) {
-        Promise.all(imageIds.map(async (imageId) => {
-          const dataUrl = await ensureImageCached(imageId)
-          if (!dataUrl) {
-            showToast('部分图片已不存在', 'error')
-            return
-          }
-          addInputImage(await toReferenceImage(imageId, dataUrl))
-        })).then(() => {
-          showToast('已上传图片', 'success')
-        }).catch((err) => showToast(`上传图片失败：${err instanceof Error ? err.message : String(err)}`, 'error'))
-      }
-    }
-
-    document.addEventListener('dragenter', handleDragEnter)
-    document.addEventListener('dragover', handleDragOver)
-    document.addEventListener('dragleave', handleDragLeave)
-    document.addEventListener('drop', handleDrop)
-
-    return () => {
-      document.removeEventListener('dragenter', handleDragEnter)
-      document.removeEventListener('dragover', handleDragOver)
-      document.removeEventListener('dragleave', handleDragLeave)
-      document.removeEventListener('drop', handleDrop)
-    }
-  }, [addInputImage, showToast])
-
-  const adjustTextareaHeight = useCallback(() => {
-    const el = textareaRef.current
-    if (!el) return
-
-    // 计算图片区域等固定高度
-    const imagesHeight = imagesRef.current?.offsetHeight ?? 0
-    const fixedOverhead = imagesHeight + 140
-
-    // 展开时填满卡片的剩余空间，普通状态最多占页面的 40%。
-    const normalMaxH = Math.max(window.innerHeight * 0.4 - fixedOverhead, 80)
-    const maxH = promptExpanded
-      ? Math.max(el.parentElement?.clientHeight ?? 0, 80)
-      : normalMaxH
-
-    // 1. 清零高度以获取真实文本高度
-    el.style.transition = 'none'
-    el.style.height = '0'
-    el.style.overflowY = 'hidden'
-    const scrollH = el.scrollHeight
-
-    const placeholderEl = el.parentElement?.querySelector('.prompt-placeholder')
-    const placeholderH = placeholderEl ? placeholderEl.scrollHeight : 0
-    const minH = Math.max(42, placeholderH)
-
-    const desired = Math.max(scrollH, minH)
-    const targetH = desired > maxH ? maxH : desired
-
-    // 判断是否为单行
-    setIsSingleLine(desired <= minH)
-    setPromptCanExpand(desired > normalMaxH)
-
-    // 2. 回设旧高度并重绘以准备触发动画
-    el.style.height = prevHeightRef.current + 'px'
-    void el.offsetHeight
-
-    // 3. 恢复平滑过渡并设置新目标高度
-    el.style.transition = 'height 150ms ease, border-color 200ms, box-shadow 200ms'
-    el.style.height = targetH + 'px'
-    el.style.overflowY = desired > maxH ? 'auto' : 'hidden'
-
-    prevHeightRef.current = targetH
-  }, [promptExpanded])
-
-  // 同步 prompt 至 contentEditable
-  useEffect(() => {
-    const el = textareaRef.current
-    if (!el) return
-    // 输入时不重复渲染以防光标跳动
-    if (isUserInputRef.current) {
-      isUserInputRef.current = false
-      return
-    }
-    const parts = getPromptMentionParts(prompt, inputImages)
-    const html = prompt
-      ? parts.map((part) =>
-          part.type === 'mention'
-            ? getMentionTagHtml(part.text, part.mentionText)
-            : part.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        ).join('')
-      : ''
-    if (el.innerHTML !== html) {
-      el.innerHTML = html
-    }
-  }, [prompt, inputImages])
-
-  // 补 <br> 哨兵避免 pre-wrap 吃掉行尾 \n，同时不影响纯文本读取。
-  useEffect(() => {
-    const el = textareaRef.current
-    if (!el) return
-    const last = el.lastChild
-    const hasSentinel = last instanceof HTMLBRElement && last.dataset.sentinelBr === 'true'
-    const needSentinel = prompt.endsWith('\n')
-    if (needSentinel && !hasSentinel) {
-      const br = document.createElement('br')
-      br.dataset.sentinelBr = 'true'
-      el.appendChild(br)
-    } else if (!needSentinel && hasSentinel) {
-      last.remove()
-    }
-  }, [prompt, inputImages])
-
-  useEffect(() => {
-    adjustTextareaHeight()
-  }, [prompt, inputImages, adjustTextareaHeight, isMobile, mobileCollapsed, promptExpanded])
-
-  // 监听 selectionchange 更新光标位置（onSelect 在 contentEditable 下不可靠）
-  useEffect(() => {
-    const handleSelectionChange = () => {
-      const el = textareaRef.current
-      if (!el) return
-      const sel = window.getSelection()
-      if (!sel || sel.rangeCount === 0) return
-
-      const domRange = sel.getRangeAt(0)
-      try {
-        if (!domRange.intersectsNode(el)) {
-          syncMentionTagSelection(el)
-          return
-        }
-      } catch {
-        return
-      }
-
-      const range = getContentEditableSelection(el)
-      setCursorPos(range.start)
-      // 记到 store 中，画板等弹窗关闭后可把评论胶囊插回这里，并覆盖选中的内容；
-      // 只记录完全落在输入框内的选区，整页全选或拖选越界时不能当成要覆盖的范围
-      if (el.contains(domRange.startContainer) && el.contains(domRange.endContainer)) {
-        useStore.getState().setPromptSelection(range)
-      }
-      syncMentionTagSelection(el)
-
-      const rangeRect = domRange.getBoundingClientRect()
-      const elRect = el.getBoundingClientRect()
-      if (rangeRect.width === 0 && rangeRect.height === 0) return
-      setMenuLeft(rangeRect.left - elRect.left)
-    }
-    document.addEventListener('selectionchange', handleSelectionChange)
-    return () => document.removeEventListener('selectionchange', handleSelectionChange)
-  }, [])
-
+    if (Object.keys(imageSpec.draftChanges).length) setParams(imageSpec.draftChanges)
+  }, [imageSpec.draftChanges, setParams])
   // 输入栏卡片带 backdrop-blur，fixed 遮罩只能覆盖卡片内部，因此改为监听全局按下来关闭菜单，
   // 并吞掉随后的点击，避免关闭菜单时误触发外部按钮
   useEffect(() => {
@@ -1227,15 +246,6 @@ export default function InputBar() {
       document.removeEventListener('mousedown', handleGlobalMouseDown, true)
     }
   }, [])
-  useEffect(() => {
-    adjustTextareaHeight()
-  }, [inputImages.length, Boolean(maskDraft), maskPreviewUrl, adjustTextareaHeight])
-
-  useEffect(() => {
-    window.addEventListener('resize', adjustTextareaHeight)
-    return () => window.removeEventListener('resize', adjustTextareaHeight)
-  }, [adjustTextareaHeight])
-
   // 移动端拖动条手势
   useEffect(() => {
     const el = handleRef.current
@@ -1263,342 +273,31 @@ export default function InputBar() {
       el.removeEventListener('touchend', onTouchEnd)
     }
   }, [])
-
-  const selectClass = 'px-3 py-1.5 rounded-xl border border-transparent bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] text-xs transition-all duration-200'
-
-  const getTouchDropIndex = (touch: React.Touch) => {
-    const target = document
-      .elementFromPoint(touch.clientX, touch.clientY)
-      ?.closest<HTMLElement>('[data-input-image-index]')
-    if (!target) return null
-    const idx = Number(target.dataset.inputImageIndex)
-    if (!Number.isInteger(idx)) return null
-    const rect = getSafeBoundingClientRect(target)
-    if (!rect) return null
-    return touch.clientX < rect.left + rect.width / 2 ? idx : idx + 1
-  }
-
-  const normalizeImageDropIndex = (idx: number) => {
-    const minIdx = maskTargetImage ? 1 : 0
-    return Math.max(minIdx, Math.min(inputImages.length, idx))
-  }
-
-  const isBeforeMaskDropArea = (clientX: number) => {
-    if (!maskTargetImage) return false
-    const maskEl = document.querySelector<HTMLElement>('[data-input-image-index="0"]')
-    if (!maskEl) return false
-    const rect = getSafeBoundingClientRect(maskEl)
-    if (!rect) return false
-    return clientX < rect.left + rect.width / 2
-  }
-
-  const resetImageDrag = () => {
-    setImageDragIndex(null)
-    setImageDragOverIndex(null)
-    imageDragIndexRef.current = null
-    imageDragOverIndexRef.current = null
-    imageTouchDragRef.current = { index: null, startX: 0, startY: 0, moved: false }
-    setTouchDragPreview(null)
-    imageDragPreviewRef.current?.remove()
-    imageDragPreviewRef.current = null
-    hideImageHint()
-  }
-
-  useEffect(() => {
-    if (!touchDragPreview) return
-    const previousOverflow = document.body.style.overflow
-    const previousOverscroll = document.body.style.overscrollBehavior
-    document.body.style.overflow = 'hidden'
-    document.body.style.overscrollBehavior = 'none'
-    return () => {
-      document.body.style.overflow = previousOverflow
-      document.body.style.overscrollBehavior = previousOverscroll
-    }
-  }, [touchDragPreview])
-
-  const getDataTransferDragIndex = (e: React.DragEvent) => {
-    const value = e.dataTransfer.getData('text/plain')
-    const idx = Number(value)
-    return Number.isInteger(idx) ? idx : null
-  }
-
-  const setImageDragTarget = (idx: number | null, clientX?: number) => {
-    const fromIdx = imageDragIndexRef.current
-    if (fromIdx !== null && maskTargetImage && (idx === 0 || (clientX != null && isBeforeMaskDropArea(clientX)))) {
-      showImageHint(maskTargetImage.id)
-      imageDragOverIndexRef.current = null
-      setImageDragOverIndex(null)
-      return
-    }
-
-    if (fromIdx !== null) hideImageHint()
-    const normalizedIdx = idx == null ? null : normalizeImageDropIndex(idx)
-    const isNoopTarget = fromIdx !== null && normalizedIdx !== null && (normalizedIdx === fromIdx || normalizedIdx === fromIdx + 1)
-    const nextIdx = isNoopTarget ? null : normalizedIdx
-    imageDragOverIndexRef.current = nextIdx
-    setImageDragOverIndex(nextIdx)
-  }
-
-  const renderImageThumb = (img: (typeof inputImages)[number], idx: number) => {
-    const isMaskTarget = maskDraft?.targetImageId === img.id
-    const commentCount = getImageComments(prompt, idx).length
-    const imageHintText = isMaskTarget ? '遮罩图必须为第一张图' : ''
-    const displaySrc = isMaskTarget && maskPreviewUrl ? maskPreviewUrl : img.dataUrl
-    const isImageDragging = imageDragIndex === idx
-    const isLast = idx === inputImages.length - 1
-    const showDropBefore = imageDragOverIndex === idx && imageDragIndex !== idx
-    const showDropAfter = imageDragOverIndex === inputImages.length && isLast && imageDragIndex !== idx
-
-    const handleDragStart = (e: React.DragEvent) => {
-      if (isMaskTarget) {
-        showImageHintUntilRelease(img.id)
-        e.preventDefault()
-        return
-      }
-      hideImageHint()
-      imageDragIndexRef.current = idx
-      setImageDragIndex(idx)
-      e.dataTransfer.effectAllowed = 'move'
-      e.dataTransfer.setData('text/plain', String(idx))
-      const preview = document.createElement('div')
-      preview.style.cssText = 'position:fixed;left:-1000px;top:-1000px;width:52px;height:52px;border-radius:12px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.25);'
-      const previewImg = document.createElement('img')
-      previewImg.src = displaySrc
-      previewImg.style.cssText = 'width:52px;height:52px;object-fit:cover;display:block;'
-      preview.appendChild(previewImg)
-      document.body.appendChild(preview)
-      imageDragPreviewRef.current = preview
-      e.dataTransfer.setDragImage(preview, 26, 26)
-    }
-
-    const handleDragOver = (e: React.DragEvent) => {
-      e.preventDefault()
-      e.dataTransfer.dropEffect = 'move'
-      const fromIdx = imageDragIndexRef.current
-      if (fromIdx === null || fromIdx === idx) return
-      const rect = getSafeBoundingClientRect(e.currentTarget)
-      if (!rect) return
-      setImageDragTarget(e.clientX < rect.left + rect.width / 2 ? idx : idx + 1, e.clientX)
-    }
-
-    const handleDrop = (e: React.DragEvent) => {
-      e.preventDefault()
-      const fromIdx = imageDragIndexRef.current ?? getDataTransferDragIndex(e)
-      const toIdx = imageDragOverIndexRef.current
-      if (fromIdx !== null && toIdx !== null) {
-        moveInputImage(fromIdx, toIdx)
-      }
-      resetImageDrag()
-    }
-
-    const handleTouchStart = (e: React.TouchEvent) => {
-      if (isMaskTarget) {
-        const touch = e.touches[0]
-        imageTouchDragRef.current = { index: idx, startX: touch.clientX, startY: touch.clientY, moved: false }
-        return
-      }
-      const touch = e.touches[0]
-      imageDragIndexRef.current = idx
-      imageTouchDragRef.current = { index: idx, startX: touch.clientX, startY: touch.clientY, moved: false }
-      setTouchDragPreview(null)
-    }
-
-    const handleTouchMove = (e: React.TouchEvent) => {
-      const touch = e.touches[0]
-      const touchDrag = imageTouchDragRef.current
-      if (touchDrag.index === null) return
-
-      if (isMaskTarget) {
-        if (Math.abs(touch.clientX - touchDrag.startX) > 6 || Math.abs(touch.clientY - touchDrag.startY) > 6) {
-          e.preventDefault()
-          showImageHintUntilRelease(img.id)
-        }
-        return
-      }
-
-      touchDrag.moved = true
-      clearImageHintTimer()
-      setImageHintId(null)
-      suppressImageClickRef.current = true
-      e.preventDefault()
-      setImageDragIndex(touchDrag.index)
-      setTouchDragPreview({ src: displaySrc, x: touch.clientX, y: touch.clientY })
-      const dropIndex = getTouchDropIndex(touch)
-      setImageDragTarget(dropIndex, touch.clientX)
-    }
-
-    const handleTouchEnd = (e: React.TouchEvent) => {
-      const touchDrag = imageTouchDragRef.current
-      clearImageHintTimer()
-      if (touchDrag.index !== null && imageDragOverIndexRef.current !== null) {
-        e.preventDefault()
-        moveInputImage(touchDrag.index, imageDragOverIndexRef.current)
-        window.setTimeout(() => {
-          suppressImageClickRef.current = false
-        }, 0)
-      }
-      resetImageDrag()
-      hideLockedImageHint()
-    }
-
-    const handleTouchCancel = () => {
-      suppressImageClickRef.current = false
-      hideLockedImageHint()
-      resetImageDrag()
-    }
-
-    return (
-      <div
-        key={img.id}
-        data-input-image-index={idx}
-        className={`relative group inline-block h-[52px] w-[52px] shrink-0 self-start transition-opacity ${isImageDragging ? 'opacity-40' : ''}`}
-        style={{ touchAction: isMaskTarget ? 'auto' : 'none' }}
-        draggable={!isMobile}
-        onMouseLeave={hideImageHint}
-        onDragStart={handleDragStart}
-        onDragOver={handleDragOver}
-        onDrop={handleDrop}
-        onDragEnd={resetImageDrag}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchCancel}
-        onContextMenu={(e) => {
-          e.preventDefault()
-          const el = textareaRef.current
-          // 按输入框最后的选区插入，选中了其他内容（包括胶囊）时直接覆盖
-          const visibleLength = stripImageMentionMarkers(prompt).length
-          const recorded = useStore.getState().promptSelection
-          const selection = recorded?.prompt === prompt ? recorded : { start: visibleLength, end: visibleLength }
-          if (el) {
-            el.focus()
-            setContentEditableSelection(el, selection.start, selection.end)
-            if (document.execCommand('insertHTML', false, getMentionTagHtml(getImageMentionLabel(idx)))) {
-              syncPromptFromContentEditable()
-              return
-            }
-          }
-          const next = insertImageMentionAtVisibleRange(prompt, selection.start, selection.end, idx)
-          isUserInputRef.current = false
-          setPrompt(next.prompt)
-          window.setTimeout(() => {
-            if (textareaRef.current) {
-              textareaRef.current.focus()
-              setContentEditableCursor(textareaRef.current, next.cursor)
-            }
-          }, 0)
-        }}
-      >
-        <ButtonTooltip
-          visible={imageHintId === img.id && Boolean(imageHintText) && (!isMobile || isMaskTarget)}
-          text={imageHintText}
-        />
-        {showDropBefore && (
-          <div className="absolute -left-[5px] top-0 bottom-0 w-[2px] bg-blue-500 rounded-full z-40 shadow-sm pointer-events-none" />
-        )}
-        {showDropAfter && (
-          <div className="absolute -right-[5px] top-0 bottom-0 w-[2px] bg-blue-500 rounded-full z-40 shadow-sm pointer-events-none" />
-        )}
-        <div
-          className={`relative w-[52px] h-[52px] rounded-xl overflow-hidden shadow-sm cursor-grab active:cursor-grabbing select-none ${
-            isMaskTarget || commentCount > 0 || img.markupImageId
-              ? 'border-2 border-blue-500'
-              : 'border border-gray-200 dark:border-white/[0.08]'
-          }`}
-          onClick={() => {
-            if (suppressImageClickRef.current) return
-            setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])))
-          }}
-        >
-          {displaySrc && (
-            <div className="h-full w-full overflow-hidden">
-              <img
-                src={displaySrc}
-                className="w-full h-full object-cover hover:opacity-90 transition-opacity pointer-events-none"
-                alt=""
-              />
-            </div>
-          )}
-          {img.markupImageId && <MarkupOverlay key={img.markupImageId} imageId={img.markupImageId} />}
-          {isMaskTarget && (
-            <span className="absolute left-1 top-1 rounded bg-blue-500/90 px-1.5 py-0.5 text-[8px] leading-none text-white font-bold tracking-wider backdrop-blur-sm z-10 pointer-events-none">
-              MASK
-            </span>
-          )}
-          {commentCount > 0 && <CommentBadge count={commentCount} className={isMaskTarget ? 'left-1 top-[18px]' : 'left-1 top-1'} />}
-          <span className="absolute bottom-1 left-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/55 text-[9px] font-semibold text-white backdrop-blur-sm z-10 pointer-events-none">
-            {idx + 1}
-          </span>
-          <button
-            className="absolute inset-0 w-full h-full bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer z-20 focus:outline-none border-none"
-            onClick={(e) => {
-              e.stopPropagation()
-              setLightboxImageId(img.id, inputImages.map((i) => i.id), prompt, Object.fromEntries(inputImages.map((i) => [i.id, i.markupImageId])))
-            }}
-            title="查看"
-            aria-label="查看参考图"
-          >
-            <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.25 12s3.5-6 9.75-6 9.75 6 9.75 6-3.5 6-9.75 6S2.25 12 2.25 12z" />
-              <circle cx="12" cy="12" r="2.75" strokeWidth={2} />
-            </svg>
-          </button>
-        </div>
-        {!isMaskTarget && (
-          <span
-            className="absolute right-0 top-0 flex h-5 w-5 translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-red-500 text-white opacity-0 shadow-md transition-opacity hover:bg-red-600 group-hover:opacity-100 z-30"
-            onClick={(e) => {
-              e.stopPropagation()
-              removeInputImage(idx)
-            }}
-          >
-            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </span>
-        )}
-      </div>
-    )
-  }
-
-  // 桌面端与移动端共用的“添加图片”按钮与菜单，移动端额外提供拍照
-  const renderAddImageButton = (mobile: boolean) => (
+  const addImageButton = (
     <div
       data-add-image-menu
       className="relative flex-shrink-0"
       onMouseEnter={() => setAttachHover(true)}
       onMouseLeave={() => setAttachHover(false)}
     >
-      {!mobile && <ButtonTooltip visible={attachHover && !showUploadMenu} text={uploadImageTooltipText} />}
+      {!isMobile && <ButtonTooltip visible={attachHover && !showUploadMenu} text={uploadImageTooltipText} />}
       <button
         onClick={() => {
-          if (atImageLimit) return
           setAttachHover(false)
           setShowUploadMenu(!showUploadMenu)
         }}
-        className={`p-2.5 rounded-xl transition-all shadow-sm ${
-          atImageLimit
-            ? 'bg-gray-200 dark:bg-white/[0.04] text-gray-300 dark:text-gray-500 cursor-not-allowed'
-            : 'bg-gray-200 dark:bg-white/[0.06] hover:bg-gray-300 dark:hover:bg-white/[0.1] text-gray-500 dark:text-gray-300 hover:shadow'
-        }`}
+        className="p-2.5 rounded-xl transition-all shadow-sm bg-gray-200 dark:bg-white/[0.06] hover:bg-gray-300 dark:hover:bg-white/[0.1] text-fg-muted hover:shadow"
         aria-label={uploadImageTooltipText}
         aria-expanded={showUploadMenu}
       >
-        <svg
-          className={`w-5 h-5 transition-transform duration-200 ${showUploadMenu ? 'rotate-45' : ''}`}
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-        >
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-        </svg>
+        <PlusIcon className={`w-5 h-5 transition-transform duration-200 ${showUploadMenu ? 'rotate-45' : ''}`} />
       </button>
 
       {showUploadMenu && (
-        <div className={`absolute bottom-full ${mobile ? 'left-0' : 'right-0'} mb-2 w-32 bg-white dark:bg-gray-800 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700 overflow-hidden z-50 animate-in fade-in slide-in-from-bottom-2 duration-200`}>
-          {mobile && (
+        <div className={`absolute bottom-full ${isMobile ? 'left-0' : 'right-0'} mb-2 w-32 bg-popover rounded-xl shadow-lg border border-line overflow-hidden z-50 animate-in fade-in slide-in-from-bottom-2 duration-200`}>
+          {isMobile && (
             <button
-              className="w-full px-4 py-3 text-left text-sm text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700/50 flex items-center gap-2 transition-colors"
+              className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
               onClick={() => {
                 setShowUploadMenu(false)
                 cameraInputRef.current?.click()
@@ -1612,19 +311,17 @@ export default function InputBar() {
             </button>
           )}
           <button
-            className="w-full px-4 py-3 text-left text-sm text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700/50 flex items-center gap-2 transition-colors"
+            className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
             onClick={() => {
               setShowUploadMenu(false)
               fileInputRef.current?.click()
             }}
           >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
-            </svg>
+            <ImportIcon className="w-4 h-4" />
             上传图片
           </button>
           <button
-            className="w-full px-4 py-3 text-left text-sm text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700/50 flex items-center gap-2 transition-colors"
+            className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
             onClick={() => {
               setShowUploadMenu(false)
               setShowAddImageUrls(true)
@@ -1634,7 +331,7 @@ export default function InputBar() {
             添加链接
           </button>
           <button
-            className="w-full px-4 py-3 text-left text-sm text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700/50 flex items-center gap-2 transition-colors"
+            className="w-full px-4 py-3 text-left text-sm text-fg-body hover:bg-fill flex items-center gap-2 transition-colors"
             onClick={() => {
               setShowUploadMenu(false)
               setSketchBoard({ baseImageSrc: null })
@@ -1647,124 +344,22 @@ export default function InputBar() {
       )}
     </div>
   )
-
-  const renderClearAllButton = () => (
-    <button
-      onClick={() =>
-        setConfirmDialog({
-          title: maskTargetImage ? '清空全部输入图' : '清空参考图',
-          message: maskTargetImage
-            ? `确定要清空遮罩主图、${referenceImages.length} 张参考图和当前遮罩吗？`
-            : `确定要清空全部 ${inputImages.length} 张参考图吗？`,
-          action: () => clearInputImages(),
-        })
-      }
-      className="w-[52px] h-[52px] rounded-xl border border-dashed border-gray-300 dark:border-white/[0.08] flex flex-col items-center justify-center gap-0.5 text-gray-400 dark:text-gray-500 hover:text-red-600 hover:border-red-300 hover:bg-red-500/[0.1] dark:hover:bg-red-500/[0.16] transition-all cursor-pointer flex-shrink-0"
-      title={maskTargetImage ? '清空遮罩主图、参考图和遮罩' : '清空全部参考图'}
-    >
-      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-      </svg>
-      <span className="text-[8px] leading-none">{maskTargetImage ? '清空全部' : '清空'}</span>
-    </button>
-  )
-
-  const renderImageThumbs = () => {
-    return (
-      <div ref={imagesRef} className="sm:[contain:inline-size]">
-        <div className="grid grid-cols-[repeat(auto-fill,52px)] justify-between gap-x-2 gap-y-3 mb-3">
-          {inputImages.map((img, idx) => renderImageThumb(img, idx))}
-          {renderClearAllButton()}
-        </div>
-        {touchDragPreview?.src && createPortal(
-          <div
-            className="fixed z-[140] h-[52px] w-[52px] overflow-hidden rounded-xl shadow-xl pointer-events-none opacity-90"
-            style={{ left: touchDragPreview.x, top: touchDragPreview.y, transform: 'translate(-50%, -50%)' }}
-          >
-            <img src={touchDragPreview.src} className="h-full w-full object-cover" alt="" />
-          </div>,
-          document.body,
-        )}
-      </div>
-    )
-  }
-
-  const renderParams = () => (
-    <InputParamsPanel
-      params={panelParams}
-      setParams={setParams}
-      activeProfile={activeProfile}
-      modelValue={JSON.stringify([activeProfile.id, activeProfile.model])}
-      searchSupport={getImageSearchSupport(activeProfile, getCustomProviderDefinition(settings, activeProfile.provider))}
-      thinkingSupport={getImageThinkingSupport(activeProfile, getCustomProviderDefinition(settings, activeProfile.provider))}
-      modelOptions={modelOptions}
-      onModelChange={handleModelChange}
-      isFalProvider={isFalProvider}
-      displaySize={displaySize}
-      qualityOptions={qualityOptions}
-      selectClass={selectClass}
-      transparentOutputAvailable={transparentOutputAvailable}
-      showTransparentOutputControl={showTransparentOutputControl}
-      transparentOutputEnabled={transparentOutputEnabled}
-      transparentOutputHint={transparentOutputHint}
-      onTransparentOutputMenuOpenChange={handleTransparentOutputMenuOpenChange}
-      compressionHint={compressionHint}
-      compressionDisabled={compressionDisabled}
-      outputCompressionInput={outputCompressionInput}
-      setOutputCompressionInput={setOutputCompressionInput}
-      commitOutputCompression={commitOutputCompression}
-      moderationHint={moderationHint}
-      moderationDisabled={moderationDisabled}
-      complexityHint={complexityHint}
-      disabledReasons={disabledReasons}
-      hasInputImages={inputImages.length > 0}
-      agentAutoImageCount={agentAutoImageCount}
-      outputImageLimit={outputImageLimit}
-      nInput={nInput}
-      setNInputFocused={setNInputFocused}
-      commitN={commitN}
-      handleNInputChange={handleNInputChange}
-      handleNLimitIncreaseAttempt={handleNLimitIncreaseAttempt}
-      showAgentNHint={showAgentNHint}
-      hideNLimitHint={hideNLimitHint}
-      startAgentNHintTouch={startAgentNHintTouch}
-      clearAgentNHintTouchTimer={clearAgentNHintTouchTimer}
-      nLimitHint={nLimitHint}
-      nLimitHintText={nLimitHintText}
-      streamConcurrentByN={streamConcurrentByN}
-      streamConcurrentHint={streamConcurrentHint}
-      sizeHint={sizeHint}
-      qualityHint={qualityHint}
-      onOpenSizePicker={() => setShowSizePicker(true)}
-      showBatch={showBatch}
-      batchEnabled={batchEnabled}
-      batchMode={settings.batchPromptMode}
-      batchConcurrencyLimited={settings.batchPromptConcurrencyLimited}
-      batchConcurrency={settings.batchPromptConcurrency}
-      batchPromptCount={batchPromptCount}
-      batchProgress={batchProgress}
-      onBatchChange={setSettings}
-      onStopBatch={stopBatchPrompts}
-    />
-  )
-
-  const showFavoriteCollectionBatchBar = inCollectionOverview && selectedFavoriteCollectionIds.length > 0
-  const showTaskBatchBar = !showFavoriteCollectionBatchBar && selectedTaskIds.length > 0
-
   return (
     <>
-      <DragUploadOverlay visible={isDragging} atImageLimit={atImageLimit} maxImages={MAX_INPUT_IMAGES} />
+      <DragUploadOverlay visible={isDragging} maxImages={inputImageLimit} />
 
-      {showAddImageUrls && <AddImageUrlsModal onClose={() => setShowAddImageUrls(false)} />}
+      {showAddImageUrls && <AddImageUrlsModal inputImageLimit={inputImageLimit} onClose={() => setShowAddImageUrls(false)} />}
 
       {showSizePicker && (
         <SizePickerModal
-          currentSize={disabledReasons.autoSize && params.size === 'auto' ? DEFAULT_FAL_IMAGE_SIZE : params.size}
-          onSelect={(size) => setParams({ size })}
+          currentSize={imageSpec.params.size}
+          onSelect={setParams}
           onClose={() => setShowSizePicker(false)}
-          autoDisabledReason={isAgnesProvider ? 'Agnes 使用固定输出尺寸' : disabledReasons.autoSize}
-          codexCli={activeProfile.codexCli}
-          agnes={isAgnesProvider}
+          autoDisabledReason={autoSizeReason}
+          sizePolicy={imageSpec.sizePolicy}
+          currentRatio={imageSpec.params.aspect_ratio}
+          currentResolution={imageSpec.params.resolution}
+          resolveSizeSelection={imageSpec.resolveSizeSelection}
         />
       )}
 
@@ -1775,25 +370,9 @@ export default function InputBar() {
       >
         {/* 桌面端输入栏宽度只由参数栏内容决定（最宽与任务卡片区域对齐），其余区域用 contain 排除在宽度计算之外 */}
         <div className="sm:[contain:inline-size]">
-          <InputBatchBars
-            showFavoriteCollectionBatchBar={showFavoriteCollectionBatchBar}
-            showTaskBatchBar={showTaskBatchBar}
-            selectedTaskIds={selectedTaskIds}
-            tasks={tasks}
-            clearFavoriteCollectionSelection={clearFavoriteCollectionSelection}
-            onSelectAllVisibleFavoriteCollections={handleSelectAllVisibleFavoriteCollections}
-            onInvertVisibleFavoriteCollections={handleInvertVisibleFavoriteCollections}
-            onDownloadSelectedFavoriteCollections={handleDownloadSelectedFavoriteCollections}
-            onDeleteSelectedFavoriteCollections={handleDeleteSelectedFavoriteCollections}
-            clearSelection={clearSelection}
-            onSelectAllVisibleTasks={handleSelectAllVisibleTasks}
-            onInvertVisibleTasks={handleInvertVisibleTasks}
-            onToggleFavorite={privacyMode ? undefined : handleToggleFavorite}
-            onDownloadSelected={handleDownloadSelected}
-            onDeleteSelected={handleDeleteSelected}
-          />
+          <InputBatchBars />
         </div>
-        <div ref={cardRef} className={`bg-white/70 dark:bg-gray-900/70 backdrop-blur-2xl border border-white/50 dark:border-white/[0.08] shadow-[0_8px_30px_rgb(0,0,0,0.08)] dark:shadow-[0_8px_30px_rgb(0,0,0,0.3)] rounded-2xl sm:rounded-3xl p-3 sm:p-4 ring-1 ring-black/5 dark:ring-white/10${promptExpanded ? ' flex min-h-0 flex-1 flex-col' : ''}`}>
+        <div ref={cardRef} className={`bg-white/70 dark:bg-gray-900/70 backdrop-blur-2xl border border-white/50 dark:border-white/[0.08] shadow-[0_8px_30px_rgb(0,0,0,0.08)] dark:shadow-[0_8px_30px_rgb(0,0,0,0.3)] rounded-2xl sm:rounded-3xl p-3 sm:p-4 ring-1 ring-edge${promptExpanded ? ' flex min-h-0 flex-1 flex-col' : ''}`}>
           {/* 移动端拖动条 */}
           <div
             ref={handleRef}
@@ -1809,242 +388,81 @@ export default function InputBar() {
             <div className={`w-10 h-1 rounded-full bg-gray-300 dark:bg-white/[0.06] transition-transform duration-200 ${mobileCollapsed ? 'scale-x-75' : ''}`} />
           </div>
 
-          {/* 输入图片行（移动端可折叠） */}
-          {inputImages.length > 0 && (
-            isMobile ? (
-              <>
-                <div className={`collapse-section${mobileCollapsed ? ' collapsed' : ''}`}>
-                  <div className="collapse-inner">
-                    {renderImageThumbs()}
-                  </div>
-                </div>
-                {mobileCollapsed && (
-                  <div className="text-xs text-gray-400 dark:text-gray-500 mb-2 ml-1">
-                    {maskDraft ? `1 张遮罩主图 · ${referenceImages.length} 张参考图` : `${inputImages.length} 张参考图`}
-                  </div>
-                )}
-              </>
-            ) : (
-              renderImageThumbs()
-            )
-          )}
+          <ReferenceImageStrip
+            imagesRef={imagesRef}
+            isMobile={isMobile}
+            mobileCollapsed={mobileCollapsed}
+            inputImageLimit={inputImageLimit}
+            inputLimitHint={inputLimitHint}
+            maskDisabledReason={maskDisabledReason}
+            onInsertMention={(index) => editorRef.current?.insertImageMention(index)}
+          />
+          <PromptMentionEditor
+            ref={editorRef}
+            imagesRef={imagesRef}
+            activeAgentConversation={activeAgentConversation}
+            isMobile={isMobile}
+            mobileCollapsed={mobileCollapsed}
+            promptExpanded={promptExpanded}
+            onToggleExpanded={() => {
+              setPromptExpanded((expanded) => !expanded)
+              setMobileCollapsed(false)
+            }}
+            promptPlaceholder={promptPlaceholder}
+            canSubmit={canSubmit}
+            onSubmit={submitCurrentMode}
+          />
 
-          {/* 输入框 */}
-          <div className={`relative grid sm:[contain:inline-size]${promptExpanded ? ' min-h-0 flex-1' : ''}`}>
-            {showAtImageMenu && (
-              <div style={{ left: `${menuLeft}px` }} className="absolute bottom-full z-50 mb-2 w-64 overflow-hidden rounded-2xl border border-transparent bg-white/95 p-1.5 shadow-xl ring-1 ring-black/5 backdrop-blur-xl dark:bg-gray-800/95 dark:ring-white/[0.06]">
-                <div className="px-2 pb-1 pt-0.5 text-[11px] text-gray-400 dark:text-gray-500">选择图片引用</div>
-                <div className="max-h-56 overflow-y-auto custom-scrollbar">
-                  {atImageOptions.map((option, optionIndex) => (
-                    <button
-                      key={option.key}
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault()
-                        selectAtImageOption(option)
-                      }}
-                      onMouseEnter={() => setAtImageMenuIndex(optionIndex)}
-                      className={`flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left text-xs transition-colors ${
-                        optionIndex === atImageMenuIndex
-                          ? 'bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-300'
-                          : 'text-gray-700 hover:bg-gray-50 dark:text-gray-300 dark:hover:bg-white/[0.06]'
-                        }`}
-                    >
-                      <AtImageOptionThumb option={option} />
-                      <span className="min-w-0 flex-1 truncate font-medium">{option.label}</span>
-                      {option.type === 'agent-output' && <span className="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-500 dark:bg-white/[0.06] dark:text-gray-400">历史</span>}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-            <div
-              ref={textareaRef}
-              contentEditable
-              suppressContentEditableWarning
-              onInput={(e) => {
-                isUserInputRef.current = true
-                const el = e.currentTarget
-                const range = getContentEditableSelection(el)
-                setCursorPos(range.start)
-                syncMentionTagSelection(el)
-                const text = getContentEditablePlainText(el)
-                setPrompt(text)
-                setAtImageMenuIndex(0)
-                setAtImageMenuDismissed(false)
-              }}
-              onSelect={(e) => {
-                const el = e.currentTarget
-                const range = getContentEditableSelection(el)
-                setCursorPos(range.start)
-                syncMentionTagSelection(el)
-                setAtImageMenuIndex(0)
-                setAtImageMenuDismissed(false)
-              }}
-              onKeyDown={handleKeyDown}
-              onCompositionStart={() => {
-                isComposingRef.current = true
-              }}
-              onCompositionEnd={() => {
-                isComposingRef.current = false
-              }}
-              onPaste={handlePromptPaste}
-              onCopy={handlePromptCopy}
-              onClick={(e) => {
-                const el = textareaRef.current
-                if (!el) return
-                const target = e.target as HTMLElement
-                if (target.classList.contains('mention-tag')) {
-                  const sel = window.getSelection()
-                  if (sel) {
-                    const range = document.createRange()
-                    range.selectNode(target)
-                    sel.removeAllRanges()
-                    sel.addRange(range)
-                    syncMentionTagSelection(el)
-                  }
-                  return
-                }
-
-                syncMentionTagSelection(el)
-              }}
-              aria-label={promptPlaceholder}
-              className={`col-start-1 row-start-1 min-h-[42px] w-full overflow-hidden ios-rounded-scroll-fix whitespace-pre-wrap break-words rounded-2xl border border-gray-200/60 bg-white/50 pl-4 pr-10 py-3 text-sm leading-relaxed shadow-sm outline-none transition-[border-color,box-shadow] duration-200 focus:ring-1 focus:ring-blue-300/40 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-gray-100 dark:focus:ring-blue-500/30${promptExpanded ? ' !h-full !overflow-y-auto' : ''}`}
-            />
-            {prompt.length === 0 && (
-              <div className={`prompt-placeholder col-start-1 row-start-1 pointer-events-none pl-4 pr-10 py-3 text-sm leading-relaxed text-gray-400 dark:text-gray-500${
-                isMobile && mobileCollapsed ? ' truncate' : ''
-              }`}>
-                {promptPlaceholder}
-              </div>
-            )}
-            {prompt.length > 0 && (
-              <div
-                className={`absolute z-10 ${
-                  isSingleLine ? 'right-3 top-1/2 -translate-y-1/2' : 'right-3 top-3'
-                }`}
-                onMouseEnter={() => setClearPromptHover(true)}
-                onMouseLeave={() => setClearPromptHover(false)}
-              >
-                <ButtonTooltip visible={clearPromptHover} text="清空文本" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClearPromptHover(false)
-                    handleClearPrompt()
-                  }}
-                  className="flex items-center justify-center rounded-full p-1 text-gray-400 transition-all duration-200 hover:bg-gray-100 hover:text-gray-600 focus:outline-none dark:hover:bg-white/[0.08] dark:hover:text-gray-200"
-                  aria-label="清空文本"
-                >
-                  <CloseIcon className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-            {showPromptExpand && (
-              <div
-                className="absolute bottom-2.5 right-2.5 z-10"
-                onMouseEnter={() => setExpandPromptHover(true)}
-                onMouseLeave={() => setExpandPromptHover(false)}
-              >
-                <ButtonTooltip visible={expandPromptHover} text={promptExpanded ? '恢复输入框' : '展开输入框'} />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExpandPromptHover(false)
-                    setPromptExpanded((expanded) => !expanded)
-                    setMobileCollapsed(false)
-                  }}
-                  className="flex items-center justify-center rounded-md p-1 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 focus:outline-none dark:hover:bg-white/[0.08] dark:hover:text-gray-200"
-                  aria-label={promptExpanded ? '恢复输入框' : '展开输入框'}
-                  aria-pressed={promptExpanded}
-                >
-                  {promptExpanded ? <CollapseIcon className="h-4 w-4" /> : <ExpandIcon className="h-4 w-4" />}
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* 参数 + 按钮 */}
-          <div className="mt-3">
-            {/* 桌面端布局 */}
-            <div className="hidden sm:flex items-center justify-between gap-3">
-              {renderParams()}
-
-              <div className="flex gap-2 flex-shrink-0">
-                {renderAddImageButton(false)}
-                <div
-                  className="relative"
-                  onMouseEnter={() => setSubmitHover(true)}
-                  onMouseLeave={() => setSubmitHover(false)}
-                >
-                  <ButtonTooltip visible={(activeAgentIsRunning || !hasSubmitApiConfig || batchRunning) && submitHover} text={submitTooltipText} />
-                  <button
-                    onClick={() => activeAgentIsRunning ? stopActiveAgentResponse() : hasSubmitApiConfig ? submitCurrentMode() : setShowSettings(true)}
-                    disabled={activeAgentIsRunning ? false : hasSubmitApiConfig ? !canSubmit : false}
-                    className={`p-2.5 rounded-xl transition-all shadow-sm hover:shadow ${
-                      activeAgentIsRunning
-                        ? 'bg-red-500 text-white hover:bg-red-600'
-                        : !hasSubmitApiConfig
-                        ? 'bg-gray-300 dark:bg-white/[0.06] text-white cursor-pointer'
-                        : 'bg-blue-500 text-white hover:bg-blue-600 disabled:bg-gray-300 dark:disabled:bg-white/[0.04] disabled:opacity-50 disabled:cursor-not-allowed'
-                    }`}
-                    aria-label={submitButtonAriaLabel}
-                  >
-                    {activeAgentIsRunning ? (
-                      <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
-                        <rect x="7" y="7" width="10" height="10" rx="1.5" />
-                      </svg>
-                    ) : (
-                      <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
-                      </svg>
-                    )}
-                  </button>
-                </div>
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+            <div className={isMobile ? `collapse-section${mobileCollapsed ? ' collapsed' : ''}` : 'contents'}>
+              <div className={isMobile ? 'collapse-inner' : 'contents'}>
+                <InputParamsPanel
+                  spec={imageSpec}
+                  activeProfile={activeProfile}
+                  modelGroups={visibleModelGroups}
+                  canSwitchProfile={canSwitchProfile}
+                  onModelChange={handleModelPick}
+                  onOpenSettings={openApiSettings}
+                  autoSizeReason={autoSizeReason}
+                  onOpenSizePicker={() => setShowSizePicker(true)}
+                  showBatch={showBatch}
+                  batchEnabled={batchEnabled}
+                  batchPromptCount={batchPromptCount}
+                />
+                {isMobile && <div className="h-2" />}
               </div>
             </div>
-
-            {/* 移动端布局 */}
-            <div className="sm:hidden flex flex-col gap-2">
-              <div className={`collapse-section${mobileCollapsed ? ' collapsed' : ''}`}>
-                <div className="collapse-inner">
-                  {renderParams()}
-                  <div className="h-2" />
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {renderAddImageButton(true)}
-                <div
-                  className="relative flex-1"
-                  onMouseEnter={() => setSubmitHover(true)}
-                  onMouseLeave={() => setSubmitHover(false)}
+            <div className="flex items-center gap-2 sm:shrink-0">
+              {addImageButton}
+              <div
+                className="relative flex-1 sm:flex-none"
+                onMouseEnter={() => setSubmitHover(true)}
+                onMouseLeave={() => setSubmitHover(false)}
+              >
+                <ButtonTooltip visible={showSubmitTooltip} text={submitTooltipText} />
+                <button
+                  onClick={() => activeAgentIsRunning ? stopActiveAgentResponse() : hasSubmitApiConfig ? submitCurrentMode() : setShowSettings(true)}
+                  disabled={activeAgentIsRunning ? false : hasSubmitApiConfig ? !canSubmit : false}
+                  aria-label={submitButtonAriaLabel}
+                  className={`w-full flex items-center justify-center gap-2 py-2.5 sm:p-2.5 rounded-xl text-sm font-medium transition-all shadow-sm sm:hover:shadow ${
+                    activeAgentIsRunning
+                      ? 'btn-danger'
+                      : !hasSubmitApiConfig
+                      ? 'bg-gray-300 dark:bg-white/[0.06] text-white cursor-pointer'
+                      : 'btn-primary disabled:bg-gray-300 dark:disabled:bg-white/[0.04] disabled:opacity-50 disabled:cursor-not-allowed'
+                  }`}
                 >
-                  <ButtonTooltip visible={(activeAgentIsRunning || !hasSubmitApiConfig || batchRunning) && submitHover} text={submitTooltipText} />
-                  <button
-                    onClick={() => activeAgentIsRunning ? stopActiveAgentResponse() : hasSubmitApiConfig ? submitCurrentMode() : setShowSettings(true)}
-                    disabled={activeAgentIsRunning ? false : hasSubmitApiConfig ? !canSubmit : false}
-                    aria-label={submitButtonAriaLabel}
-                    className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all shadow-sm ${
-                      activeAgentIsRunning
-                        ? 'bg-red-500 text-white hover:bg-red-600'
-                        : !hasSubmitApiConfig
-                        ? 'bg-gray-300 dark:bg-white/[0.06] text-white cursor-pointer'
-                        : 'bg-blue-500 text-white hover:bg-blue-600 disabled:bg-gray-300 dark:disabled:bg-white/[0.04] disabled:opacity-50 disabled:cursor-not-allowed'
-                    }`}
-                  >
-                    {activeAgentIsRunning ? (
-                      <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
-                        <rect x="7" y="7" width="10" height="10" rx="1.5" />
-                      </svg>
-                    ) : (
-                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
-                      </svg>
-                    )}
-                    {activeAgentIsRunning ? '停止生成' : maskDraft ? '遮罩编辑' : batchEnabled ? `批量生成 ${batchPromptCount} 条` : '生成图像'}
-                  </button>
-                </div>
+                  {activeAgentIsRunning ? (
+                    <svg className="w-4 h-4 sm:w-5 sm:h-5" fill="currentColor" viewBox="0 0 24 24">
+                      <rect x="7" y="7" width="10" height="10" rx="1.5" />
+                    </svg>
+                  ) : (
+                    <svg className="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                    </svg>
+                  )}
+                  <span className="sm:hidden">{activeAgentIsRunning ? '停止生成' : maskDraft ? '遮罩编辑' : batchEnabled ? `批量生成 ${batchPromptCount} 条` : '生成图像'}</span>
+                </button>
               </div>
             </div>
           </div>

@@ -1,31 +1,36 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { GIF_FRAME_COUNT_RANGE, GIF_FRAME_DURATION_RANGE, IMAGE_COMPLEXITIES, MAX_INPUT_IMAGES, OUTPUT_FORMATS, type ApiProfile, type AppSettings, type InputImage, type TaskParams } from '../types'
+import type { ApiProfile, AppSettings, InputImage, TaskParams, TaskRecord } from '../types'
+import { isRecord } from './isRecord'
+import { useSettingsDataTransfer } from './dataProgress'
+import { parseCliParameterPatch, getInputImageProfile, resolveCliParams } from '../domain/image'
 import {
   createDefaultOpenAIProfile,
-  getActiveApiProfile,
   getCustomProviderDefinition,
-  normalizeSettings,
+  resolveApiProfileModel,
   splitModelList,
   switchApiProfileProvider,
   validateApiProfile,
-} from './apiProfiles'
+} from '../providers/profileConfig'
+import { APP_SETTINGS_SCOPE, getActiveApiProfile, normalizeSettings } from '../store/settingsSchema'
 import { requestBrowserNotificationPermission } from './browserNotification'
-import { ensureImageCached } from './imageCache'
+import { ensureImageCached, ensureImageDimensionsCached } from './imageCache'
 import { toReferenceImage } from './inputImages'
-import { normalizeParamsForSettings, supportsTransparentOutput } from './paramCompatibility'
+import { getGeneratedImageCount, getTaskLifecycle, getTaskOutputSlots } from './taskState'
+import { getActualRatioAndResolution } from './size'
+import { shouldUseApiProxy } from './devProxy'
+import { builtinAdapters, fetchProviderModels } from '../providers/registry'
 import { getProxySetting, setProxySetting } from './networkProxy'
-import { getPresetProfileIds, isPresetConfigOnlyEnabled, isPresetProfileLocked, isPresetProvider, isPresetProviderLocked } from './presetConfig'
+import { getPresetProfileIds, isPresetConfigOnlyEnabled, isPresetProfileLocked, isPresetProviderLocked } from './presetConfig'
 import {
+  applyApiProfileDeletion,
+  applyCustomProviderDeletion,
   buildCustomProvider,
-  getApiProfileDeleteBlock,
-  getCustomProviderDeleteBlock,
+  isSameModelListConnection,
   newId,
   prepareSettingsForCommit,
-  removeApiProfile,
-  removeCustomProvider,
 } from './settingsActions'
-import { createInputImageFromFile, submitTask, useStore, waitForTaskSettled } from '../store'
+import { createInputImageFromFile, removeTaskOutput, submitTask, useStore, waitForTaskSettled } from '../store'
 
 // 仅客户端：执行命令行发来的命令（Rust 侧见 src-tauri/src/cli.rs）。
 // 命令直接操作应用里的设置、参数和历史，与用户在界面上操作的效果相同，结果立即反映到界面
@@ -45,28 +50,42 @@ interface CliReply {
 
 // get_settings 返回、update_settings 可修改的设置项。旧版单配置字段以启用中的 API 配置为准，
 // API 配置、自定义服务商和启用的配置由各自的参数或工具修改
-const SETTING_KEYS = [
-  'providerOrder', 'clearInputAfterSubmit', 'persistInputOnRestart', 'reuseTaskApiProfileTemporarily', 'alwaysShowRetryButton',
-  'saveTasksToActiveFavoriteCollection', 'retryMode', 'allowPromptRewrite', 'imagePromptHints', 'taskCompletionNotification', 'autoCheckUpdate', 'writeLogFile', 'enterSubmit',
-  'privacyModeShortcut', 'colorMode', 'uiFont', 'uiFontName', 'monoFont', 'monoFontName', 'showBatchPrompt', 'batchPromptEnabled',
-  'batchPromptMode', 'batchPromptConcurrencyLimited', 'batchPromptConcurrency', 'referenceImageEditAction', 'zipDownloadRoutes',
-  'saveLocationMode', 'agentScrollToBottomAfterSubmit', 'agentMaxToolRounds', 'agentWebSearch', 'agentMathFormattingPrompt',
-  'agentApiConfigMode', 'agentTextProfileId', 'agentImageProfileId',
-] satisfies Array<keyof AppSettings>
+const SETTING_KEYS = (Object.keys(APP_SETTINGS_SCOPE) as Array<keyof AppSettings>).filter(
+  (key) => (APP_SETTINGS_SCOPE[key] === 'sync' || APP_SETTINGS_SCOPE[key] === 'local') && key !== 'activeProfileId',
+)
 
-const PROFILE_FIELDS = new Set([
-  'name', 'provider', 'baseUrl', 'apiKey', 'model', 'selectedModel', 'showInModelPicker', 'imageGenerationModel', 'timeout', 'apiMode',
-  'reasoningEffort', 'codexCli', 'apiProxy', 'responseFormatB64Json', 'streamImages', 'streamPartialImages', 'transparentBackgroundMethod', 'svgModel',
-])
+const PROFILE_FIELDS = {
+  id: false,
+  isDefault: false,
+  description: false,
+  providerDrafts: false,
+  name: true,
+  provider: true,
+  baseUrl: true,
+  apiKey: true,
+  model: true,
+  selectedModel: true,
+  showInModelList: true,
+  imageGenerationModel: true,
+  timeout: true,
+  apiMode: true,
+  reasoningEffort: true,
+  codexCli: true,
+  apiProxy: true,
+  responseFormatB64Json: true,
+  streamImages: true,
+  streamPartialImages: true,
+  transparentBackgroundMethod: true,
+  svgModel: true,
+  svgReasoningEffort: true,
+} as const satisfies Record<keyof ApiProfile, boolean>
 
-const QUALITIES = ['auto', 'low', 'medium', 'high', 'xhigh', 'max']
+const WRITABLE_PROFILE_FIELDS = new Set<string>(
+  (Object.keys(PROFILE_FIELDS) as Array<keyof ApiProfile>).filter((key) => PROFILE_FIELDS[key]),
+)
 
 const text = (value: string): CliReply => ({ text: value, data: { message: value } })
 const json = (value: unknown): CliReply => ({ text: JSON.stringify(value, null, 2), data: value })
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function getSettings() {
   return normalizeSettings(useStore.getState().settings)
@@ -91,59 +110,6 @@ function describeProfile(settings: AppSettings, profile: ApiProfile) {
   }
 }
 
-/** 校验并解析生图参数，只返回传入的字段 */
-function parseParams(args: Record<string, unknown>) {
-  const patch: Partial<TaskParams> = {}
-  if (args.size !== undefined) {
-    if (typeof args.size !== 'string' || !args.size.trim()) throw new Error('size 必须是非空字符串')
-    patch.size = args.size.trim()
-  }
-  if (args.quality !== undefined) {
-    if (typeof args.quality !== 'string' || !QUALITIES.includes(args.quality)) throw new Error(`quality 只能是 ${QUALITIES.join('、')}`)
-    patch.quality = args.quality as TaskParams['quality']
-  }
-  if (args.complexity !== undefined) {
-    if (!IMAGE_COMPLEXITIES.includes(args.complexity as TaskParams['complexity'])) throw new Error(`complexity 只能是 ${IMAGE_COMPLEXITIES.join('、')}`)
-    patch.complexity = args.complexity as TaskParams['complexity']
-  }
-  if (args.output_format !== undefined) {
-    if (!OUTPUT_FORMATS.includes(args.output_format as TaskParams['output_format'])) throw new Error(`output_format 只能是 ${OUTPUT_FORMATS.join('、')}`)
-    patch.output_format = args.output_format as TaskParams['output_format']
-  }
-  for (const [key, range] of [['frame_count', GIF_FRAME_COUNT_RANGE], ['frame_duration_ms', GIF_FRAME_DURATION_RANGE]] as const) {
-    const value = args[key]
-    if (value === undefined) continue
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < range.min || value > range.max) {
-      throw new Error(`${key} 必须是 ${range.min}–${range.max} 的整数`)
-    }
-    patch[key] = value
-  }
-  if (args.moderation !== undefined) {
-    if (args.moderation !== 'auto' && args.moderation !== 'low') throw new Error('moderation 只能是 auto、low')
-    patch.moderation = args.moderation
-  }
-  if (args.output_compression !== undefined) {
-    const value = args.output_compression
-    if (value !== null && (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 100)) {
-      throw new Error('output_compression 必须是 0–100 的整数或 null')
-    }
-    patch.output_compression = value
-  }
-  if (args.n !== undefined) {
-    if (typeof args.n !== 'number' || !Number.isInteger(args.n) || args.n < 1) throw new Error('n 必须是正整数')
-    patch.n = args.n
-  }
-  if (args.transparent_output !== undefined) {
-    if (typeof args.transparent_output !== 'boolean') throw new Error('transparent_output 必须是 true 或 false')
-    patch.transparent_output = args.transparent_output
-  }
-  const format = patch.output_format ?? useStore.getState().params.output_format
-  if (patch.transparent_output && format === 'jpeg') {
-    throw new Error('透明背景不支持 jpeg 格式')
-  }
-  return patch
-}
-
 /** 图片文件在应用数据目录中的路径；name 是 --output 复制时用的文件名，同一任务多张时加序号 */
 async function imageFiles(ids: string[], fileNameBase: string) {
   const paths = await invoke<Array<string | null>>('image_paths', { ids })
@@ -154,6 +120,23 @@ async function imageFiles(ids: string[], fileNameBase: string) {
   })
 }
 
+async function describeTaskOutputs(task: TaskRecord) {
+  return Promise.all(getTaskOutputSlots(task).map(async (slot) => {
+    if (slot.remoteOutput) return { index: slot.requestIndex + 1, url: slot.remoteOutput.url, download_error: slot.remoteOutput.downloadError }
+    if (!slot.imageId) return { index: slot.requestIndex + 1, error: slot.error }
+    const dimensions = await ensureImageDimensionsCached(slot.imageId)
+    const actual = getActualRatioAndResolution(dimensions ? `${dimensions.width}x${dimensions.height}` : undefined, task.params)
+    return {
+      index: slot.requestIndex + 1,
+      image_id: slot.imageId,
+      width: dimensions?.width ?? null,
+      height: dimensions?.height ?? null,
+      aspect_ratio: actual.aspect_ratio ?? null,
+      resolution: actual.resolution ?? null,
+    }
+  }))
+}
+
 async function generateImage(requestId: number, args: Record<string, unknown>): Promise<CliReply> {
   const prompts = (Array.isArray(args.prompts) ? args.prompts : [args.prompt])
     .filter((item): item is string => typeof item === 'string')
@@ -162,21 +145,20 @@ async function generateImage(requestId: number, args: Record<string, unknown>): 
   if (!prompts.length) throw new Error('提示词不能为空')
 
   // submitTask 遇到这些情况只在界面上提示，这里先检查，把原因交给命令行
-  const profileError = validateApiProfile(getActiveApiProfile(getSettings()))
+  const state = useStore.getState()
+  const settings = normalizeSettings(state.settings)
+  const profile = getActiveApiProfile(settings)
+  const profileError = validateApiProfile(profile)
   if (profileError) throw new Error(`应用启用的 API 配置不完整：${profileError}`)
-  if (useStore.getState().batchProgress) throw new Error('应用正在批量提交任务，请等它完成后再试')
+  if (state.batchProgress) throw new Error('应用正在批量提交任务，请等它完成后再试')
 
   const references = Array.isArray(args.reference_images) ? args.reference_images : []
-  if (references.length > MAX_INPUT_IMAGES) throw new Error(`参考图最多 ${MAX_INPUT_IMAGES} 张`)
-  const params = parseParams(args)
-  // 与 submitTask 相同：按提交时的配置规范化后再检查，不支持 SVG 的模型会自动改用 PNG
-  const settings = getSettings()
-  const finalParams = normalizeParamsForSettings({ ...useStore.getState().params, ...params }, settings, { hasInputImages: references.length > 0 })
-  if (references.length && finalParams.output_format === 'svg') throw new Error('SVG 只能用于文生图，请去掉参考图或换用其他格式')
-  if (finalParams.transparent_output && !supportsTransparentOutput(settings, getActiveApiProfile(settings), finalParams.output_format)) {
-    throw new Error('当前自定义服务商未映射 $params.background，SVG 和 GIF 无法使用透明背景，请关闭透明背景或换用 PNG、WebP')
-  }
+  const { patch, spec, error } = resolveCliParams(args, settings, profile, state.params, {
+    inputImageCount: references.length,
+  })
+  if (error) throw new Error(error)
   const inputImages: InputImage[] = []
+  const inputImageUrls: (string | null)[] = []
   for (const item of references) {
     if (typeof item !== 'string') throw new Error('参考图中有无法识别的项')
     if (item.startsWith('data:')) {
@@ -185,19 +167,24 @@ async function generateImage(requestId: number, args: Record<string, unknown>): 
       const image = await createInputImageFromFile(new File([blob], 'image', { type: blob.type }))
       if (!image) throw new Error('参考图中有无法识别的图片')
       inputImages.push(image)
+      inputImageUrls.push(null)
       continue
     }
     const dataUrl = await ensureImageCached(item)
     if (!dataUrl) throw new Error(`找不到参考图中的图片 ID：${item}`)
-    inputImages.push(await toReferenceImage(item, dataUrl))
+    const image = await toReferenceImage(item, dataUrl)
+    inputImages.push(image)
+    inputImageUrls.push(state.imageSourceUrls[image.id] ?? null)
   }
 
-  if (Object.keys(params).length) useStore.getState().setParams(params)
-  const taskIds = await submitTask({ input: { prompts, inputImages } })
+  const urlError = spec.output.request?.inputUrlError(inputImageUrls)
+  if (urlError) throw new Error(urlError)
+  if (Object.keys(patch).length) useStore.getState().setParams(patch)
+  const taskIds = await submitTask({ input: { prompts, inputImages, inputImageUrls, settings, prepared: spec } })
   if (!taskIds.length) throw new Error('应用没有创建任务，原因见应用中的提示')
   // 命令行中途被中断时，凭这些 ID 用 history 查结果
   await invoke('cli_progress', { id: requestId, text: `已提交任务：${taskIds.join('、')}` })
-  await Promise.all(taskIds.map((id) => waitForTaskSettled(id, () => false)))
+  await Promise.all(taskIds.map((id) => waitForTaskSettled(id)))
   const tasks = taskIds.map((id) => useStore.getState().tasks.find((task) => task.id === id))
 
   const files: Array<{ path: string, name: string }> = []
@@ -210,7 +197,7 @@ async function generateImage(requestId: number, args: Record<string, unknown>): 
       results.push({ task_id: taskIds[idx], status: 'deleted' })
       continue
     }
-    if (task.status === 'error' || !task.outputImages.length) {
+    if (task.status === 'error' || !getGeneratedImageCount(task)) {
       const error = task.error || '没有返回图片'
       lines.push(`${label}任务 ${task.id} 失败：${error}`)
       results.push({ task_id: task.id, status: 'error', error })
@@ -218,12 +205,12 @@ async function generateImage(requestId: number, args: Record<string, unknown>): 
     }
     const taskFiles = await imageFiles(task.outputImages, `task-${task.id}`)
     files.push(...taskFiles)
-    const failed = task.outputErrors?.length ? `；另有 ${task.outputErrors.length} 张失败` : ''
-    lines.push(`${label}任务 ${task.id} 完成${failed}，图片：`, ...taskFiles.map((file) => `  ${file.path}`))
-    results.push({ task_id: task.id, status: 'done', image_ids: task.outputImages, files: taskFiles.map((file) => file.path), failed_images: task.outputErrors?.length ?? 0 })
+    const failed = task.outputErrors?.length ? '（部分失败）' : ''
+    lines.push(`${label}任务 ${task.id} 完成${failed}，图片：`, ...taskFiles.map((file) => `  ${file.path}`), ...(task.remoteOutputs ?? []).map((output) => `  未下载：${output.url}`))
+    results.push({ task_id: task.id, status: 'done', image_ids: task.outputImages, files: taskFiles.map((file) => file.path), failed_images: task.outputErrors?.length ?? 0, outputs: await describeTaskOutputs(task) })
   }
   if (taskIds.length < prompts.length) lines.push(`批量提交被停止，只开始了 ${taskIds.length} / ${prompts.length} 条`)
-  if (!files.length) throw new Error(lines.join('\n'))
+  if (!files.length && !tasks.some((task) => task?.status === 'done' && task.remoteOutputs?.length)) throw new Error(lines.join('\n'))
   return { text: lines.join('\n'), data: { tasks: results, submitted: taskIds.length, requested: prompts.length, files: files.map((file) => file.path) }, files }
 }
 
@@ -239,7 +226,7 @@ async function listHistory(args: Record<string, unknown>) {
     ...(missing.length ? { missing } : {}),
     tasks: await Promise.all(tasks.map(async (task) => ({
       task_id: task.id,
-      status: task.status,
+      status: getTaskLifecycle(task),
       prompt: task.prompt,
       params: task.params,
       profile: task.apiProfileName,
@@ -247,6 +234,7 @@ async function listHistory(args: Record<string, unknown>) {
       created_at: new Date(task.createdAt).toISOString(),
       reference_image_ids: task.inputImageIds,
       image_ids: task.outputImages,
+      outputs: await describeTaskOutputs(task),
       files: (await imageFiles(task.outputImages, `task-${task.id}`)).map((file) => file.path),
       error: task.error,
     }))),
@@ -264,6 +252,72 @@ async function getImage(args: Record<string, unknown>): Promise<CliReply> {
   return { text: files.map((file) => file.path).join('\n'), data: { image_ids: ids, files: files.map((file) => file.path) }, files }
 }
 
+async function deleteTaskResult(args: Record<string, unknown>) {
+  const task = useStore.getState().tasks.find((item) => item.id === args.task_id)
+  if (!task) throw new Error('找不到这个任务')
+  if (task.status !== 'done') throw new Error('只能删除已完成任务的结果')
+  if (typeof args.index !== 'number' || !Number.isSafeInteger(args.index) || args.index < 1) throw new Error('结果序号必须是从 1 开始的整数')
+  const outputs = getTaskOutputSlots(task)
+  const output = outputs.find((slot) => slot.requestIndex + 1 === args.index)
+  if (!output) throw new Error('找不到这个结果，请用 history 查看当前序号')
+  if (outputs.length <= 1) throw new Error('最后一项结果不能单独删除，请在应用中删除整个任务')
+  if (!await removeTaskOutput(task.id, output)) throw new Error('删除失败，请用 history 查看当前结果后重试')
+  return { text: '结果已删除', data: { task_id: task.id, deleted_index: args.index }, files: [] }
+}
+
+function describeParameters(args: Record<string, unknown>) {
+  const settings = getSettings()
+  if (args.all && (args.profile_id !== undefined || args.model !== undefined)) throw new Error('--all 不与 --profile、--model 同时使用')
+  const selected = settings.profiles.find((profile) => profile.id === (args.profile_id ?? settings.activeProfileId))
+  if (!args.all && !selected) throw new Error(`找不到 API 配置：${args.profile_id}`)
+  const draft = useStore.getState().params
+  const count = args.input_image_count ?? (args.has_input_images ? 1 : 0)
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) throw new Error('参考图数量必须是非负整数')
+  if (args.has_input_images && args.input_image_count !== undefined) throw new Error('--with-images 不与 --input-count 同时使用')
+  const context = { inputImageCount: count }
+  const patch = parseCliParameterPatch(args)
+  const profiles = args.all ? settings.profiles : [selected!]
+  return {
+    active_profile_id: settings.activeProfileId,
+    context: { has_input_images: count > 0, ...(args.input_image_count !== undefined ? { input_image_count: count } : {}), output_format: draft.output_format, ...patch },
+    profiles: profiles.map((profile) => {
+      const provider = getCustomProviderDefinition(settings, profile.provider)
+      const models = args.all ? splitModelList(profile.model) : [args.model ?? resolveApiProfileModel(profile, undefined, provider).model]
+      if (models.some((model) => typeof model !== 'string' || !splitModelList(profile.model).includes(model))) throw new Error(`模型不在配置 ${profile.name} 中`)
+      return {
+        id: profile.id, name: profile.name, provider: profile.provider,
+        models: (models as string[]).map((model) => {
+          const resolved = resolveApiProfileModel(profile, model, provider)
+          const result = resolveCliParams(args, settings, resolved, draft, context, patch)
+          const spec = result.spec
+          const keys = Object.keys(spec.controls) as Array<keyof TaskParams>
+          const maskReason = spec.output.maskDisabledReason
+          const urlPositions = [...spec.output.urlSlots ?? []].filter((idx) => idx < spec.output.inputImageLimit).map((idx) => idx + 1)
+          return {
+            model, size_mode: spec.sizePolicy.mode,
+            ...(result.error ? { unavailable_reason: result.error } : {}),
+            parameters: Object.fromEntries(keys.map((key) => {
+              const control = spec.controls[key]
+              const value = result.explicitError && args[key] !== undefined ? result.patch[key] : spec.params[key]
+              return [key, {
+                type: control.type, value: value ?? (control.type === 'boolean' ? false : key === 'thinking_level' ? 'auto' : null), visible: control.visible, enabled: !control.disabledReason,
+                ...(control.disabledReason ? { disabled_reason: control.disabledReason } : {}),
+                ...(control.options ? { options: control.options.map((option) => ({ value: control.type === 'boolean' ? option.value === 'true' : option.value, label: option.label, enabled: !control.disabledReason && !option.disabledReason, ...(option.disabledReason ? { disabled_reason: option.disabledReason } : {}) })) } : {}),
+                ...(control.min !== undefined ? { min: control.min, max: control.max } : {}),
+                ...(control.allowedValues ? { allowed_values: control.allowedValues } : {}),
+                ...(control.nullable !== undefined ? { nullable: control.nullable } : {}),
+                ...(control.hint ? { hint: control.hint } : {}),
+              }]
+            })),
+            reference_images: { max: spec.output.inputImageLimit, ...(urlPositions.length ? { url_required_positions: urlPositions } : {}) },
+            mask: { enabled: !maskReason, ...(maskReason ? { disabled_reason: maskReason } : {}) },
+          }
+        }),
+      }
+    }),
+  }
+}
+
 async function describeSettings() {
   const settings = getSettings()
   return {
@@ -279,7 +333,7 @@ async function describeSettings() {
 
 async function updateSettings(args: Record<string, unknown>) {
   const settings = getSettings()
-  const patch = isObject(args.settings) ? args.settings : {}
+  const patch = isRecord(args.settings) ? args.settings : {}
   const unknown = Object.keys(patch).filter((key) => !(SETTING_KEYS as string[]).includes(key))
   if (unknown.length) throw new Error(`没有这些设置项，或不能在这里修改：${unknown.join('、')}`)
   const activeId = typeof args.active_profile_id === 'string' ? args.active_profile_id : undefined
@@ -287,13 +341,22 @@ async function updateSettings(args: Record<string, unknown>) {
     if (!settings.profiles.some((profile) => profile.id === activeId)) throw new Error(`找不到 API 配置：${activeId}`)
     if (isPresetConfigOnlyEnabled() && !getPresetProfileIds().has(activeId)) throw new Error('应用只允许使用预置的 API 配置')
   }
+  const nextSettings = normalizeSettings({ ...settings, ...patch, activeProfileId: activeId ?? settings.activeProfileId })
+  const state = useStore.getState()
+  const profile = getInputImageProfile({
+    settings: nextSettings, appMode: state.appMode, reusedTaskApiModel: state.reusedTaskApiModel,
+    reusedTaskApiProfileId: activeId === undefined ? state.reusedTaskApiProfileId : null,
+  })
+  const params = isRecord(args.params)
+    ? resolveCliParams(args.params, nextSettings, profile, state.params, { inputImageCount: state.inputImages.length, hasMask: Boolean(state.maskDraft), agent: state.appMode === 'agent' })
+    : undefined
+  if (params?.explicitError) throw new Error(params.explicitError)
   // 与设置页相同：开启任务完成通知前先取得通知权限
   if (patch.taskCompletionNotification === true && !settings.taskCompletionNotification) {
     const result = await requestBrowserNotificationPermission()
     if (!result.ok) throw new Error('系统没有允许通知，无法开启任务完成通知')
   }
-  const params = isObject(args.params) ? parseParams(args.params) : {}
-  if (isObject(args.proxy)) {
+  if (isRecord(args.proxy)) {
     const proxy = { ...await getProxySetting(), ...args.proxy }
     if (proxy.mode !== 'system' && proxy.mode !== 'none' && proxy.mode !== 'custom') throw new Error('proxy.mode 只能是 system、none、custom')
     if (typeof proxy.url !== 'string') throw new Error('proxy.url 必须是字符串')
@@ -304,7 +367,7 @@ async function updateSettings(args: Record<string, unknown>) {
     if (activeId !== undefined) useStore.getState().setReusedTaskApiProfile(null)
     commit({ ...settings, ...patch, ...(activeId !== undefined ? { activeProfileId: activeId } : {}) } as AppSettings)
   }
-  if (Object.keys(params).length) useStore.getState().setParams(params)
+  if (params && Object.keys(params.patch).length) useStore.getState().setParams(params.patch)
 
   const saved = await describeSettings()
   return json({
@@ -315,10 +378,46 @@ async function updateSettings(args: Record<string, unknown>) {
   })
 }
 
+async function fetchProfileModels(args: Record<string, unknown>) {
+  const settings = getSettings()
+  const id = args.id ?? settings.activeProfileId
+  const profile = settings.profiles.find((item) => item.id === id)
+  if (!profile) throw new Error(`找不到 API 配置：${id}`)
+  const append = args.append === true
+  if (append && isPresetProfileLocked(profile.id)) throw new Error('这个预置的 API 配置已锁定，无法追加模型')
+
+  const mapping = getCustomProviderDefinition(settings, profile.provider)?.modelList
+  let catalog: string[]
+  try {
+    catalog = await fetchProviderModels(profile, shouldUseApiProxy(profile.apiProxy), AbortSignal.timeout(profile.timeout * 1000), mapping)
+  } catch (err) {
+    console.warn('获取模型列表失败', err)
+    throw err
+  }
+  let models = catalog
+  if (append) {
+    if (useSettingsDataTransfer.getState().mode) {
+      throw new Error('应用正在同步或导入导出数据，请稍后再试')
+    }
+    const latest = getSettings()
+    const currentMapping = getCustomProviderDefinition(latest, profile.provider)?.modelList
+    const current = latest.profiles.find((item) => item.id === id)
+    if (!current || !isSameModelListConnection({ ...profile, modelList: mapping }, { ...current, modelList: currentMapping })) {
+      throw new Error('API 配置已更改，请重新获取模型列表')
+    }
+    const selected = args.models ?? catalog
+    const available = new Set(catalog)
+    if (!Array.isArray(selected) || selected.some((model) => !available.has(model))) throw new Error('指定的模型不在供应商返回的列表中')
+    models = splitModelList([current.model, ...selected].join(','))
+    saveApiProfile({ id, profile: { model: models.join(', ') } })
+  }
+  return { text: models.join('\n'), data: { profile_id: id, models } }
+}
+
 function saveApiProfile(args: Record<string, unknown>) {
-  if (!isObject(args.profile)) throw new Error('profile 必须是对象')
+  if (!isRecord(args.profile)) throw new Error('profile 必须是对象')
   const fields = args.profile
-  const unknown = Object.keys(fields).filter((key) => !PROFILE_FIELDS.has(key))
+  const unknown = Object.keys(fields).filter((key) => !WRITABLE_PROFILE_FIELDS.has(key))
   if (unknown.length) throw new Error(`API 配置没有这些字段，或不能修改：${unknown.join('、')}`)
   const settings = getSettings()
   const id = typeof args.id === 'string' ? args.id : ''
@@ -333,7 +432,7 @@ function saveApiProfile(args: Record<string, unknown>) {
   const base = existing ?? createDefaultOpenAIProfile({ id: newId('openai'), name: '新配置' })
   const provider = typeof fields.provider === 'string' ? fields.provider : base.provider
   const customProvider = getCustomProviderDefinition(settings, provider)
-  if (!['openai', 'google', 'xai', 'sb2api-async', 'fal', 'grok', 'agnes'].includes(provider) && !customProvider) throw new Error(`没有这个服务商：${provider}`)
+  if (!builtinAdapters.has(provider) && !customProvider) throw new Error(`没有这个服务商：${provider}`)
   const switched = provider === base.provider ? base : switchApiProfileProvider(base, provider, customProvider ?? undefined)
   const profile = { ...switched, ...fields, provider } as ApiProfile
   if (fields.selectedModel !== undefined && !splitModelList(profile.model).includes(String(fields.selectedModel))) {
@@ -354,18 +453,20 @@ function saveApiProfile(args: Record<string, unknown>) {
 
 function deleteApiProfile(args: Record<string, unknown>) {
   const id = String(args.id ?? '')
-  const settings = getSettings()
-  const block = getApiProfileDeleteBlock(settings, id)
-  if (block) throw new Error(block)
   const state = useStore.getState()
-  if (id === state.reusedTaskApiProfileId) state.setReusedTaskApiProfile(null)
-  if (getPresetProfileIds().has(id)) state.dismissPresetProfile(id)
-  const saved = commit(removeApiProfile(settings, id))
+  const block = applyApiProfileDeletion(getSettings(), id, {
+    reusedTaskApiProfileId: state.reusedTaskApiProfileId,
+    clearReusedTaskApiProfile: () => state.setReusedTaskApiProfile(null),
+    dismissPresetProfile: state.dismissPresetProfile,
+    commit,
+  })
+  if (block) throw new Error(block)
+  const saved = getSettings()
   return text(`已删除 API 配置，当前启用：${getActiveApiProfile(saved).name}（${saved.activeProfileId}）`)
 }
 
 function saveCustomProvider(args: Record<string, unknown>) {
-  if (!isObject(args.provider)) throw new Error('provider 必须是对象')
+  if (!isRecord(args.provider)) throw new Error('provider 必须是对象')
   const settings = getSettings()
   const id = typeof args.id === 'string' ? args.id : null
   if (id && !settings.customProviders.some((item) => item.id === id)) throw new Error(`找不到自定义服务商：${id}`)
@@ -383,16 +484,31 @@ function saveCustomProvider(args: Record<string, unknown>) {
 
 function deleteCustomProvider(args: Record<string, unknown>) {
   const id = String(args.id ?? '')
-  const settings = getSettings()
-  const block = getCustomProviderDeleteBlock(settings, id)
+  const block = applyCustomProviderDeletion(getSettings(), id, {
+    dismissPresetProvider: useStore.getState().dismissPresetProvider,
+    commit,
+  })
   if (block) throw new Error(block)
-  if (isPresetProvider(id)) useStore.getState().dismissPresetProvider(id)
-  commit(removeCustomProvider(settings, id))
   return text('已删除自定义服务商，使用它的 API 配置已切回 OpenAI 兼容接口')
 }
 
+const CLI_WRITE_TOOLS = new Set([
+  'generate_image',
+  'delete_task_result',
+  'update_settings',
+  'save_api_profile',
+  'delete_api_profile',
+  'save_custom_provider',
+  'delete_custom_provider',
+])
+
 async function runTool(request: CliRequest): Promise<CliReply> {
-  const args = isObject(request.arguments) ? request.arguments : {}
+  const args = isRecord(request.arguments) ? request.arguments : {}
+  const isWriteTool = CLI_WRITE_TOOLS.has(request.tool)
+    || (request.tool === 'fetch_profile_models' && Boolean(args.append))
+  if (isWriteTool && useSettingsDataTransfer.getState().mode) {
+    throw new Error('应用正在同步或导入导出数据，请稍后再试')
+  }
   switch (request.tool) {
     case 'generate_image':
       return generateImage(request.id, args)
@@ -400,10 +516,16 @@ async function runTool(request: CliRequest): Promise<CliReply> {
       return listHistory(args)
     case 'get_image':
       return getImage(args)
+    case 'delete_task_result':
+      return deleteTaskResult(args)
     case 'get_settings':
       return json(await describeSettings())
+    case 'get_parameters':
+      return json(describeParameters(args))
     case 'update_settings':
       return updateSettings(args)
+    case 'fetch_profile_models':
+      return fetchProfileModels(args)
     case 'save_api_profile':
       return saveApiProfile(args)
     case 'delete_api_profile':

@@ -1,18 +1,11 @@
 import { zipSync } from 'fflate'
 import type { TaskRecord } from '../types'
+import { getImageExtension } from './dataUrl'
 import { trackDataTransfer } from './dataOperations'
 import { getNumberedFileNameBase, sanitizeFileNamePart } from './exportFileName'
 import { ensureImageCached } from './imageCache'
 import { apiFetch, isTauri } from './platform'
 import { pickSaveDir, saveFile, saveFileToDir, type SaveDir } from './saveFile'
-
-const MIME_EXTENSIONS: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'image/svg+xml': 'svg',
-}
 
 export interface DownloadImagesResult {
   successCount: number
@@ -42,6 +35,26 @@ export function withSaveLocation(msg: string, location?: string) {
 /** Rust 命令的错误是字符串（例如默认保存地址不可用），附上原因；其他错误只提示下载失败 */
 export function getDownloadErrorMessage(err: unknown) {
   return typeof err === 'string' ? `下载失败，${err}` : '下载失败'
+}
+
+export function notifyDownloadResult(
+  result: DownloadImagesResult,
+  showToast: (msg: string, type?: 'success' | 'error' | 'info') => void,
+  successMessage?: string | ((count: number) => string),
+) {
+  if (result.canceled) return
+  if (result.successCount === 0) {
+    showToast(getDownloadErrorMessage(result.error), 'error')
+    return
+  }
+  if (result.failCount > 0) {
+    showToast(`部分下载失败：成功 ${result.successCount}，失败 ${result.failCount}`, 'error')
+    return
+  }
+  const msg = typeof successMessage === 'function'
+    ? successMessage(result.successCount)
+    : successMessage ?? (result.successCount > 1 ? `下载成功：${result.successCount} 张图片` : '下载成功')
+  showToast(withSaveLocation(msg, result.location), 'success')
 }
 
 /** dir 为客户端中已选好的保存目录；未传入时，客户端下载多张会先弹出一次目录选择框，单张弹出保存对话框（“默认地址”模式下都直接写入默认保存地址） */
@@ -161,7 +174,8 @@ async function getImageBlob(imageIdOrUrl: string): Promise<Blob> {
 }
 
 function getBlobExtension(blob: Blob): string {
-  return MIME_EXTENSIONS[blob.type.toLowerCase()] ?? blob.type.split('/')[1] ?? 'png'
+  const ext = getImageExtension(blob.type) ?? blob.type.split('/')[1] ?? 'png'
+  return ext === 'jpeg' ? 'jpg' : ext
 }
 
 function delay(ms: number) {

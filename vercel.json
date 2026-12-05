@@ -5,6 +5,10 @@
   },
   "rewrites": [
     {
+      "source": "/grok-api/models",
+      "destination": "https://grok.aisenno.com/v1/models"
+    },
+    {
       "source": "/agnes-api/images/generations",
       "destination": "https://apihub.agnes-ai.com/v1/images/generations"
     },
