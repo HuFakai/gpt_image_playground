@@ -13,6 +13,7 @@ import { isAgentTaskPromptPending } from '../lib/taskPromptDisplay'
 import { getTaskPromptText } from '../lib/promptImageMentions'
 import { CheckIcon, CloseIcon, CodeIcon, EditIcon, ExclamationIcon, FavoriteIcon, HistoryIcon, ImageIcon, RefreshIcon, SparklesIcon, SpinnerIcon, TransparentBgIcon, TrashIcon } from './icons'
 import { TooltipButton } from './TooltipButton'
+import TaskCloudSyncButton from './TaskCloudSyncButton'
 
 interface Props {
   task: TaskRecord
@@ -428,6 +429,7 @@ export default function TaskCard({
               onTouchEnd={(e) => e.stopPropagation()}
               onTouchCancel={(e) => e.stopPropagation()}
             >
+              <TaskCloudSyncButton task={task} />
               {(phase === 'error' || (task.status === 'done' && settings.alwaysShowRetryButton)) && (
                 <TooltipButton
                   tooltip="重试任务"

@@ -33,6 +33,10 @@ export interface SyncStatusSnapshot {
   scopeKey: string
   lastSyncAt: number | null
   lastSyncSummary: string | null
+  taskHashes: Record<string, string>
+  syncedImageIds: Set<string>
+  activeTaskIds: string[] | null
+  failedTaskIds: string[]
 }
 
 export function createEmptyPendingDeletes(): PendingSyncDeletes {
@@ -245,13 +249,21 @@ export const useSyncStatus = create<SyncStatusSnapshot>(() => ({
   scopeKey: '',
   lastSyncAt: null,
   lastSyncSummary: null,
+  taskHashes: {},
+  syncedImageIds: new Set(),
+  activeTaskIds: [],
+  failedTaskIds: [],
 }))
 
-function publishSyncStatus(state: LocalSyncState) {
+export function publishSyncStatus(state: LocalSyncState) {
+  const known = new Set(state.knownRemoteBlobs)
   useSyncStatus.setState({
+    ...(useSyncStatus.getState().scopeKey !== state.scopeKey ? { failedTaskIds: [] } : {}),
     scopeKey: state.scopeKey,
     lastSyncAt: state.lastSyncAt,
     lastSyncSummary: state.lastSyncSummary,
+    taskHashes: Object.fromEntries(Object.entries(state.baseline.tasks).filter(([, entry]) => !entry.deleted).map(([id, entry]) => [id, entry.hash])),
+    syncedImageIds: new Set(Object.values(state.remoteImages).filter((image) => known.has(image.blobHash)).map((image) => image.id)),
   })
 }
 

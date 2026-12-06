@@ -53,7 +53,7 @@ export function formatHttpError(protocol: 'webdav' | 's3', status: number, actio
     return new SyncStorageError(`${label} 目标路径或存储桶不存在（HTTP 404）。`, { status })
   }
   if (status === 429 || status === 503 || status === 500 || status === 502 || status === 504) {
-    return new SyncStorageError(`${label} 服务器暂时不可用或触发限流（HTTP ${status}），请稍后重试。`, { status, retryable: true })
+    return new SyncStorageError(`${label} ${action}失败（HTTP ${status}），服务器暂时不可用或触发限流，请稍后重试。`, { status, retryable: true })
   }
   return new SyncStorageError(`${label} ${action}失败（HTTP ${status}）。`, { status })
 }
@@ -66,7 +66,8 @@ export function formatNetworkError(protocol: 'webdav' | 's3', err: unknown): Syn
   if (!isTauri && err instanceof TypeError) {
     if (protocol === 'webdav') {
       return new SyncStorageError(
-        '无法连接到 WebDAV 服务器，可能是地址不可达或服务器未配置浏览器跨域（CORS）。公有网盘的 WebDAV 通常不支持网页端直连，建议使用桌面客户端、同域反向代理或改用 S3 兼容存储。',
+        'WebDAV 网络请求中断，请检查网络后重试。若网页端持续失败，请检查服务器的浏览器跨域（CORS）配置。',
+        { retryable: true },
       )
     }
     return new SyncStorageError(

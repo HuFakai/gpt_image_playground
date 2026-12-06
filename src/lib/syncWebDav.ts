@@ -155,7 +155,12 @@ export function createWebDavStorage(config: WebDavSyncConfig): SyncStorage {
         void res.body?.cancel()
         throw formatHttpError('webdav', res.status, '列举目录')
       }
-      return parsePropfindEntries(await res.text(), targetUrl, basePathname)
+      try {
+        return parsePropfindEntries(await res.text(), targetUrl, basePathname)
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err
+        throw formatNetworkError('webdav', err)
+      }
     }, signal)
   }
 
@@ -208,7 +213,12 @@ export function createWebDavStorage(config: WebDavSyncConfig): SyncStorage {
           void res.body?.cancel()
           throw formatHttpError('webdav', res.status, '下载文件')
         }
-        return new Uint8Array(await res.arrayBuffer())
+        try {
+          return new Uint8Array(await res.arrayBuffer())
+        } catch (err) {
+          if (isAbortError(err, signal)) throw err
+          throw formatNetworkError('webdav', err)
+        }
       }, signal)
     },
 

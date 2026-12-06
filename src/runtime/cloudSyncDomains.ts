@@ -135,6 +135,8 @@ export async function reconcileTaskDomainAndImages({
   favoriteCollections,
   defaultFavoriteCollectionId,
   imageSourceUrls,
+  selectedTaskIds,
+  onBlobConfirmed,
 }: {
   storage: SyncStorage
   taskPull: RemoteDomainPull
@@ -148,6 +150,8 @@ export async function reconcileTaskDomainAndImages({
   favoriteCollections: FavoriteCollection[]
   defaultFavoriteCollectionId: string | null
   imageSourceUrls: Record<string, string>
+  selectedTaskIds?: Set<string>
+  onBlobConfirmed?: () => Promise<void>
 }): Promise<TaskDomainReconcileResult> {
   const storedTasks = (await getAllTasks())
     .filter((task) => task.status !== 'running')
@@ -156,6 +160,9 @@ export async function reconcileTaskDomainAndImages({
     normalizeAgentConversations(await getAllAgentConversations()).filter((conv) => !isEmptyAgentConversation(conv)),
   )
   const localTaskMap = Object.fromEntries(storedTasks.map((t) => [t.id, t]))
+  if (selectedTaskIds && Array.from(selectedTaskIds).some((id) => !localTaskMap[id])) {
+    throw new Error('选中的任务尚未保存或已被删除，请刷新后重试。')
+  }
   const preDownloadTasksById = new Map(storedTasks.map((t) => [t.id, t]))
   const localFavMap = Object.fromEntries(favoriteCollections.map((c) => [c.id, c]))
   const localConvMap = Object.fromEntries(storedConversations.map((c) => [c.id, c]))
@@ -180,6 +187,28 @@ export async function reconcileTaskDomainAndImages({
     taskPull.changes.favoriteMeta,
   )
   const convRes = resolveEntityMap(localConvMap, localSync.baseline.agentConversations, localConvDiff, taskPull.changes.agentConversations, { preferRemoteOnFirstSyncConflict: true })
+  const favoriteMetaBaseline = selectedTaskIds && favMetaRes.outbound ? localSync.baseline.favoriteMeta : favMetaRes.baseline
+
+  if (selectedTaskIds) {
+    const favoriteIds = new Set(storedTasks.filter((task) => selectedTaskIds.has(task.id))
+      .flatMap((task) => task.favoriteCollectionIds ?? (task.isFavorite && defaultFavoriteCollectionId ? [defaultFavoriteCollectionId] : [])))
+    // 未发布的本机变更保留原基线，后续完整同步仍会检测并上传。
+    for (const [result, baseline, ids] of [
+      [taskRes, localSync.baseline.tasks, selectedTaskIds],
+      [favRes, localSync.baseline.favoriteCollections, favoriteIds],
+      [convRes, localSync.baseline.agentConversations, new Set<string>()],
+    ] as const) {
+      for (const id of Object.keys(result.outbound)) {
+        if (ids.has(id)) continue
+        delete result.outbound[id]
+        if (baseline[id]) result.baseline[id] = baseline[id]
+        else delete result.baseline[id]
+      }
+    }
+    if (favMetaRes.outbound) {
+      favMetaRes.outbound = undefined
+    }
+  }
 
   const sanitizedTasksMap: Record<string, TaskRecord> = {}
   for (const [id, task] of Object.entries(taskRes.items)) {
@@ -220,7 +249,9 @@ export async function reconcileTaskDomainAndImages({
   }
 
   const imagesToUploadMeta: Record<string, SyncImageMeta> = {}
-  const uploadSourceIds = needFullBlobVerify ? allMergedReferencedIds : outboundReferencedImageIds
+  const uploadSourceIds = selectedTaskIds
+    ? collectReferencedImageIds(mergedTasksList.filter((task) => selectedTaskIds.has(task.id)), [])
+    : needFullBlobVerify ? allMergedReferencedIds : outboundReferencedImageIds
   const uploadCandidates = Array.from(uploadSourceIds).filter((id) => localImageIds.has(id))
   const missingOutboundImageIds = Array.from(outboundReferencedImageIds).filter(
     (id) => !localImageIds.has(id) && !remoteImagesMap[id],
@@ -232,6 +263,7 @@ export async function reconcileTaskDomainAndImages({
   let uploadedImages = 0
   if (uploadCandidates.length) {
     let uploadedDone = 0
+    const pendingBlobs = new Map<string, Promise<void>>()
     updateDataProgress('上传图片', 0, uploadCandidates.length, 'image')
     await runWithConcurrency(uploadCandidates, concurrency, signal, async (imageId, workerSignal) => {
       const binary = await readLocalImageBytes(imageId)
@@ -261,13 +293,21 @@ export async function reconcileTaskDomainAndImages({
       remoteImagesMap[imageId] = meta
 
       if (!knownRemoteBlobs.has(blobHash)) {
-        const remoteKey = blobHashToRemoteKey(blobHash)
-        const exists = await storage.head(remoteKey, workerSignal)
-        if (!exists) {
-          await storage.put(remoteKey, binary.bytes, binary.mime || 'application/octet-stream', workerSignal)
-          uploadedImages++
+        let pending = pendingBlobs.get(blobHash)
+        if (!pending) {
+          pending = (async () => {
+            const remoteKey = blobHashToRemoteKey(blobHash)
+            const exists = await storage.head(remoteKey, workerSignal)
+            if (!exists) {
+              await storage.put(remoteKey, binary.bytes, binary.mime || 'application/octet-stream', workerSignal)
+              uploadedImages++
+            }
+            knownRemoteBlobs.add(blobHash)
+            await onBlobConfirmed?.()
+          })()
+          pendingBlobs.set(blobHash, pending)
         }
-        knownRemoteBlobs.add(blobHash)
+        await pending
       }
       updateDataProgress('上传图片', ++uploadedDone, uploadCandidates.length, 'image')
     })
@@ -368,7 +408,7 @@ export async function reconcileTaskDomainAndImages({
     baselinePatch: {
       tasks: taskRes.baseline,
       favoriteCollections: favRes.baseline,
-      favoriteMeta: favMetaRes.baseline,
+      favoriteMeta: favoriteMetaBaseline,
       agentConversations: convRes.baseline,
     },
     applyPayload: {

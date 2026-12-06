@@ -195,4 +195,23 @@ describe('syncStorage & transports', () => {
     expect(normalizeSyncConfig({ concurrency: 6.8 }).concurrency).toBe(6)
     expect(normalizeSyncConfig({ concurrency: 'bad' }).concurrency).toBe(4)
   })
+
+  it('retries transient browser network failures before checking a WebDAV file', async () => {
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(new Response(null, { status: 404 }))
+    globalThis.fetch = fetchMock as typeof fetch
+    const storage = createWebDavStorage({ url: 'https://dav.example/', username: '', password: '' })
+    expect(await storage.head('blobs/ab/missing')).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries a WebDAV response body interrupted after the headers arrive', async () => {
+    const interrupted = new Response('incomplete')
+    interrupted.arrayBuffer = async () => { throw new TypeError('terminated') }
+    const fetchMock = vi.fn().mockResolvedValueOnce(interrupted).mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3])))
+    globalThis.fetch = fetchMock as typeof fetch
+    const storage = createWebDavStorage({ url: 'https://dav.example/', username: '', password: '' })
+    expect(await storage.get('blobs/ab/image')).toEqual(new Uint8Array([1, 2, 3]))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
 })

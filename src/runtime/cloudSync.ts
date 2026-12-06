@@ -23,6 +23,7 @@ import {
   flushPendingSyncStateWrites,
   generateSyncId,
   loadLocalSyncState,
+  publishSyncStatus,
   resetScopeIfChanged,
   resetSyncStateForScope,
   saveLocalSyncState,
@@ -125,7 +126,7 @@ async function runCloudSyncOperation<T>(opts: {
       return opts.onError(err, signal)
     } finally {
       endDataProgress()
-      useSyncStatus.setState({ syncing: false })
+      useSyncStatus.setState({ syncing: false, activeTaskIds: [] })
     }
   }, () => {
     if (!opts.silent) state.showToast('另一个标签页正在执行云同步操作，请稍后再试', 'info')
@@ -144,6 +145,7 @@ export interface CloudSyncOptions {
   reason?: 'manual' | 'startup'
   configOverride?: SyncConfig
   storageOverride?: SyncStorage
+  taskIds?: string[]
 }
 
 export interface CloudSyncResult {
@@ -168,6 +170,8 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
     settingsUpdated: false,
   }
   let syncSettingsEnabled = false
+  const selectedTaskIds = options.taskIds ? new Set(options.taskIds) : undefined
+  if (selectedTaskIds && !selectedTaskIds.size) return emptyResult
 
   return runCloudSyncOperation<CloudSyncResult>({
     configOverride: options.configOverride,
@@ -178,10 +182,10 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
       : '有任务正在进行，已跳过启动自动同步',
     activeTaskToastType: reason === 'manual' ? 'error' : 'info',
     emptyResult,
-    validateExtra: (cfg) => (hasSyncContentSelected(cfg, presetConfigOnly) ? null : '请至少选择一项同步内容'),
+    validateExtra: (cfg) => (selectedTaskIds || hasSyncContentSelected(cfg, presetConfigOnly) ? null : '请至少选择一项同步内容'),
     run: async ({ config, storage, concurrency, scopeKey, signal }) => {
-      const syncTasks = config.syncTasks
-      const syncSettings = !presetConfigOnly && config.syncSettings
+      const syncTasks = Boolean(selectedTaskIds) || config.syncTasks
+      const syncSettings = !selectedTaskIds && !presetConfigOnly && config.syncSettings
       syncSettingsEnabled = syncSettings
 
       // 网页版尝试向浏览器申请持久化存储，降低磁盘紧张时自动回收 IndexedDB 的概率
@@ -190,6 +194,11 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
       }
 
       let localSync = resetScopeIfChanged(await loadLocalSyncState({ strict: true }), scopeKey)
+      publishSyncStatus(localSync)
+      useSyncStatus.setState((status) => ({
+        activeTaskIds: selectedTaskIds ? Array.from(selectedTaskIds) : null,
+        failedTaskIds: selectedTaskIds ? status.failedTaskIds.filter((id) => !selectedTaskIds.has(id)) : [],
+      }))
       let currentHlc = localSync.lastHlc
       const bumpHlc = () => {
         currentHlc = nextHlc(currentHlc, localSync.deviceId)
@@ -229,7 +238,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
         }
         activeVaultId = remoteVaultId
         // 仅在本次包含任务域同步时更新本机记录的云端图片清理纪元，避免只同步配置时跳过图片复核
-        activeBlobsGcAt = syncTasks ? remoteBlobsGcAt : localSync.remoteBlobsGcAt
+        activeBlobsGcAt = syncTasks && !selectedTaskIds ? remoteBlobsGcAt : localSync.remoteBlobsGcAt
         lockedMeta = {
           ...remoteMeta,
           lock: { action: 'sync' as SyncLockAction, deviceId: localSync.deviceId, lockedAt: Date.now() },
@@ -282,6 +291,14 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
             signal,
             bumpHlc,
             knownRemoteBlobs,
+            selectedTaskIds,
+            onBlobConfirmed: () => saveLocalSyncState({
+              ...localSync,
+              lastHlc: currentHlc,
+              remoteVaultId: activeVaultId,
+              remoteBlobsGcAt: activeBlobsGcAt,
+              knownRemoteBlobs: Array.from(knownRemoteBlobs),
+            }),
             favoriteCollections: latestStore.favoriteCollections,
             defaultFavoriteCollectionId: latestStore.defaultFavoriteCollectionId,
             imageSourceUrls: latestStore.imageSourceUrls,
@@ -365,9 +382,11 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
         const summary = summaryParts.length ? summaryParts.join('，') : (hasAnySyncedChange ? '已同步变更' : '已是最新')
 
         const nextPendingDeletes: PendingSyncDeletes = {
-          tasks: syncTasks ? {} : localSync.pendingDeletes.tasks,
-          favoriteCollections: syncTasks ? {} : localSync.pendingDeletes.favoriteCollections,
-          agentConversations: syncTasks ? {} : localSync.pendingDeletes.agentConversations,
+          tasks: selectedTaskIds
+            ? Object.fromEntries(Object.entries(localSync.pendingDeletes.tasks).filter(([id]) => !selectedTaskIds.has(id)))
+            : syncTasks ? {} : localSync.pendingDeletes.tasks,
+          favoriteCollections: syncTasks && !selectedTaskIds ? {} : localSync.pendingDeletes.favoriteCollections,
+          agentConversations: syncTasks && !selectedTaskIds ? {} : localSync.pendingDeletes.agentConversations,
           profiles: syncSettings ? {} : localSync.pendingDeletes.profiles,
           customProviders: syncSettings ? {} : localSync.pendingDeletes.customProviders,
         }
@@ -485,6 +504,12 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
         return { ...emptyResult, canceled: true }
       }
       console.error('syncCloudData failed', err)
+      useSyncStatus.setState((status) => ({
+        failedTaskIds: Array.from(new Set([
+          ...status.failedTaskIds,
+          ...(status.activeTaskIds ?? useStore.getState().tasks.filter((task) => task.status !== 'running').map((task) => task.id)),
+        ])),
+      }))
       if (reason === 'manual') {
         const dialog = createErrorDialog('云同步失败', err)
         if (syncSettingsEnabled && err instanceof SettingsConflictError) {

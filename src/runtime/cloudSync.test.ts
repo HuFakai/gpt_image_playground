@@ -6,7 +6,7 @@ import { cancelDataProgress, useDataProgress } from '../lib/dataProgress'
 import { setPresetConfig } from '../lib/presetConfig'
 import { ALL_FAVORITES_COLLECTION_ID } from '../lib/favoriteState'
 import { DEFAULT_SYNC_CONFIG } from '../lib/syncConfig'
-import { recordSyncDeletion, resetLocalSyncBaseline } from '../lib/syncStateStorage'
+import { recordSyncDeletion, resetLocalSyncBaseline, useSyncStatus } from '../lib/syncStateStorage'
 import type { SyncStorage } from '../lib/syncStorage'
 import { DEFAULT_SETTINGS } from '../store/settingsSchema'
 import { useStore } from '../store/state'
@@ -1109,4 +1109,98 @@ describe('cloudSync end-to-end incremental sync', () => {
     expect(useStore.getState().settings.profiles[0]?.apiKey).toBe('sk-from-other-tab')
     setItemSpy.mockRestore()
   })
+
+  it('quick-syncs only the selected task and preserves other dirty revisions for the next full sync', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('quick-a', 'a', ['quick-img-a'])
+    const second = makeTask('quick-b', 'b', ['quick-img-b'])
+    mockDb.tasks.set(first.id, first)
+    mockDb.tasks.set(second.id, second)
+    mockDb.images.set('quick-img-a', { id: 'quick-img-a', dataUrl: IMG_PNG_1 })
+    mockDb.images.set('quick-img-b', { id: 'quick-img-b', dataUrl: IMG_PNG_2 })
+    useStore.setState({ tasks: [first, second] })
+    const selected = await syncCloudData({ taskIds: [first.id], configOverride: { ...TEST_SYNC_CONFIG, syncSettings: true }, storageOverride: remote })
+    expect(selected.synced).toBe(true)
+    expect(selected.uploadedTasks).toBe(1)
+    expect(selected.uploadedImages).toBe(1)
+    expect(JSON.parse(mockDb.syncState!).baseline.tasks[second.id]).toBeUndefined()
+    expect((await remote.list('settings/deltas')).length).toBe(0)
+    expect(useSyncStatus.getState().taskHashes[first.id]).toBeTruthy()
+    expect(useSyncStatus.getState().taskHashes[second.id]).toBeUndefined()
+
+    expect((await syncCloudData({ configOverride: TEST_SYNC_CONFIG, storageOverride: remote })).uploadedTasks).toBe(1)
+    const previous = JSON.parse(mockDb.syncState!).baseline.tasks[second.id].hash
+    const changedFirst = { ...first, prompt: 'edited a' }
+    const changedSecond = { ...second, prompt: 'edited b' }
+    mockDb.tasks.set(first.id, changedFirst)
+    mockDb.tasks.set(second.id, changedSecond)
+    useStore.setState({ tasks: [changedFirst, changedSecond] })
+    const again = await syncCloudData({ taskIds: [first.id], configOverride: TEST_SYNC_CONFIG, storageOverride: remote })
+    expect(again.uploadedTasks).toBe(1)
+    expect(JSON.parse(mockDb.syncState!).baseline.tasks[second.id].hash).toBe(previous)
+    expect((await syncCloudData({ configOverride: TEST_SYNC_CONFIG, storageOverride: remote })).uploadedTasks).toBe(1)
+  })
+
+  it('keeps unrelated pending deletions when quick-syncing one task', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('keep-a', 'a', [])
+    const second = makeTask('delete-b', 'b', [])
+    mockDb.tasks.set(first.id, first)
+    mockDb.tasks.set(second.id, second)
+    useStore.setState({ tasks: [first, second] })
+    await syncCloudData({ configOverride: TEST_SYNC_CONFIG, storageOverride: remote })
+    mockDb.tasks.delete(second.id)
+    useStore.setState({ tasks: [first] })
+    await recordSyncDeletion('tasks', [second.id])
+    await syncCloudData({ taskIds: [first.id], configOverride: TEST_SYNC_CONFIG, storageOverride: remote })
+    expect(JSON.parse(mockDb.syncState!).pendingDeletes.tasks[second.id]).toBeTruthy()
+    expect(JSON.parse(mockDb.syncState!).baseline.tasks[second.id].deleted).not.toBe(true)
+    await syncCloudData({ configOverride: TEST_SYNC_CONFIG, storageOverride: remote })
+    expect(JSON.parse(mockDb.syncState!).pendingDeletes.tasks[second.id]).toBeUndefined()
+    expect(JSON.parse(mockDb.syncState!).baseline.tasks[second.id].deleted).toBe(true)
+  })
+
+  it('resumes confirmed images after a failed upload without marking the task synced', async () => {
+    const remote = createMemoryStorage()
+    const task = makeTask('resume', 'resume', ['resume-a', 'resume-b'])
+    mockDb.tasks.set(task.id, task)
+    mockDb.images.set('resume-a', { id: 'resume-a', dataUrl: IMG_PNG_1 })
+    mockDb.images.set('resume-b', { id: 'resume-b', dataUrl: IMG_PNG_2 })
+    useStore.setState({ tasks: [task] })
+    let writes = 0
+    const failing: SyncStorage = { ...remote, put: async (key, bytes) => {
+      if (key.startsWith('blobs/') && ++writes === 2) throw new Error('temporary upload error')
+      await remote.put(key, bytes)
+    } }
+    const failed = await syncCloudData({ configOverride: { ...TEST_SYNC_CONFIG, concurrency: 1 }, storageOverride: failing })
+    expect(failed.synced).toBe(false)
+    expect(JSON.parse(mockDb.syncState!).knownRemoteBlobs).toHaveLength(1)
+    expect(JSON.parse(mockDb.syncState!).baseline.tasks[task.id]).toBeUndefined()
+    expect(useSyncStatus.getState().failedTaskIds).toContain(task.id)
+    const checked: string[] = []
+    const resumed = await syncCloudData({ configOverride: { ...TEST_SYNC_CONFIG, concurrency: 1 }, storageOverride: { ...remote, head: async (key) => { checked.push(key); return remote.head(key) } } })
+    expect(resumed.synced).toBe(true)
+    expect(checked.filter((key) => key.startsWith('blobs/'))).toHaveLength(1)
+    expect(useSyncStatus.getState().failedTaskIds).not.toContain(task.id)
+  })
+
+  it('uploads identical image content only once when workers overlap', async () => {
+    const remote = createMemoryStorage()
+    const task = makeTask('duplicate', 'same bytes', ['duplicate-a', 'duplicate-b'])
+    mockDb.tasks.set(task.id, task)
+    for (const id of task.outputImages) mockDb.images.set(id, { id, dataUrl: IMG_PNG_1 })
+    useStore.setState({ tasks: [task] })
+    let blobs = 0
+    const result = await syncCloudData({ configOverride: TEST_SYNC_CONFIG, storageOverride: {
+      ...remote,
+      head: async (key) => { await new Promise((resolve) => setTimeout(resolve, 10)); return remote.head(key) },
+      put: async (key, bytes) => { if (key.startsWith('blobs/')) blobs++; await remote.put(key, bytes) },
+    } })
+    expect(result.synced).toBe(true)
+    expect(blobs).toBe(1)
+    expect(result.uploadedImages).toBe(1)
+    expect(useSyncStatus.getState().syncedImageIds.has('duplicate-a')).toBe(true)
+    expect(useSyncStatus.getState().syncedImageIds.has('duplicate-b')).toBe(true)
+  })
+
 })
