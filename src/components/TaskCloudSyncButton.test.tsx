@@ -50,9 +50,17 @@ describe('task card cloud sync control', () => {
     expect(syncCloudData).toHaveBeenCalledWith({ reason: 'manual', taskIds: [task.id] })
   })
   it('updates the confirmed status when the task is edited', () => {
-    useSyncStatus.setState({ taskHashes: { [task.id]: hashEntity(getPersistableTask(task)) }, syncedImageIds: new Set(['img']) })
-    expect(render().getAttribute('aria-label')).toBe('同步此任务：已同步')
+    const icon = render().querySelector('svg')!.innerHTML
+    act(() => useSyncStatus.setState({ taskHashes: { [task.id]: hashEntity(getPersistableTask(task)) }, syncedImageIds: new Set(['img']) }))
+    const button = render()
+    expect(button.getAttribute('aria-label')).toBe('同步此任务：已同步')
+    expect(button.disabled).toBe(true)
+    expect(button.className).toContain('text-tone-green')
+    expect(button.querySelector('svg')!.innerHTML).toBe(icon)
+    act(() => button.click())
+    expect(syncCloudData).not.toHaveBeenCalled()
     expect(render({ ...task, prompt: 'edited' }).getAttribute('aria-label')).toBe('同步此任务：待更新')
+    expect(button.disabled).toBe(false)
   })
   it('opens settings when cloud sync is disabled and blocks active data operations', () => {
     useStore.setState({ syncConfig: { ...config, enabled: false } })

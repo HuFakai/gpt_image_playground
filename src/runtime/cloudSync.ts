@@ -8,9 +8,11 @@ import { isTauri } from '../lib/platform'
 import { isPresetConfigOnlyEnabled } from '../lib/presetConfig'
 import { throwIfAborted } from '../lib/serverSentEvents'
 import { getSyncScopeKey, hasSyncContentSelected, normalizeSyncConcurrency, validateSyncConnectionConfig } from '../lib/syncConfig'
+import { getTaskCloudSyncStatus } from '../lib/taskCloudSync'
 import {
   blobHashToRemoteKey,
   gzipJson,
+  hashEntity,
   nextHlc,
   pruneSyncBaseline,
   receiveHlc,
@@ -31,7 +33,7 @@ import {
   type PendingSyncDeletes,
 } from '../lib/syncStateStorage'
 import type { SyncStorage } from '../lib/syncStorage'
-import { flushAgentConversations } from '../store/persistence'
+import { flushAgentConversations, getPersistableTask } from '../store/persistence'
 import { useStore } from '../store/state'
 import {
   applySyncedSettingsAndCalibrateBaseline,
@@ -131,7 +133,7 @@ async function runCloudSyncOperation<T>(opts: {
   }, () => {
     if (!opts.silent) state.showToast('另一个标签页正在执行云同步操作，请稍后再试', 'info')
     return opts.emptyResult
-  }), () => opts.emptyResult)
+  }), () => opts.emptyResult, opts.background)
 }
 
 export async function testCloudSyncConnection(config: SyncConfig, signal?: AbortSignal): Promise<void> {
@@ -196,6 +198,15 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
 
       let localSync = resetScopeIfChanged(await loadLocalSyncState({ strict: true }), scopeKey)
       await saveLocalSyncState(localSync, localSync)
+      if (selectedTaskIds) {
+        const status = useSyncStatus.getState()
+        for (const task of await getAllTasks()) {
+          if (selectedTaskIds.has(task.id) && getTaskCloudSyncStatus(task.id, hashEntity(getPersistableTask(task)), collectReferencedImageIds([task], []), scopeKey, status) === 'synced') {
+            selectedTaskIds.delete(task.id)
+          }
+        }
+        if (!selectedTaskIds.size) return { ...emptyResult, synced: true }
+      }
       useSyncStatus.setState((status) => ({
         activeTaskIds: selectedTaskIds ? Array.from(selectedTaskIds) : null,
         failedTaskIds: selectedTaskIds ? status.failedTaskIds.filter((id) => !selectedTaskIds.has(id)) : [],

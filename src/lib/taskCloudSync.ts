@@ -10,9 +10,9 @@ export function getTaskCloudSyncStatus(
   snapshot: SyncStatusSnapshot,
 ): TaskCloudSyncStatus {
   if (snapshot.scopeKey !== scopeKey) return 'pending'
-  if (snapshot.syncing && (snapshot.activeTaskIds === null || snapshot.activeTaskIds.includes(taskId))) return 'syncing'
   const previous = snapshot.taskHashes[taskId]
   if (previous === hash && Array.from(imageIds).every((id) => snapshot.syncedImageIds.has(id))) return 'synced'
+  if (snapshot.syncing && (snapshot.activeTaskIds === null || snapshot.activeTaskIds.includes(taskId))) return 'syncing'
   if (snapshot.failedTaskIds.includes(taskId)) return 'error'
   return previous ? 'changed' : 'pending'
 }

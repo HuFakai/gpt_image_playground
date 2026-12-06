@@ -20,7 +20,7 @@ export interface DataProgress {
 export const useDataProgress = create<{ progress: DataProgress | null }>(() => ({ progress: null }))
 
 // 设置中从点击导出导入/清空到结束（含选择保存位置）；隐私模式据此在传输期间保留设置弹窗
-export const useSettingsDataTransfer = create<{ mode: DataProgress['mode'] | 'clear' | null }>(() => ({ mode: null }))
+export const useSettingsDataTransfer = create<{ mode: DataProgress['mode'] | 'clear' | null; background: boolean }>(() => ({ mode: null, background: false }))
 
 // 同一阶段内的计数更新至多每 100ms 写一次 store，避免逐张图片触发渲染
 const THROTTLE_MS = 100

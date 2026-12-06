@@ -9,7 +9,7 @@ import { getTaskCloudSyncStatus } from '../lib/taskCloudSync'
 import { isTaskActive } from '../lib/taskState'
 import { syncCloudData, useStore } from '../store'
 import { getPersistableTask } from '../store/persistence'
-import { CheckIcon, CloudSyncIcon, ExclamationIcon, SpinnerIcon } from './icons'
+import { CloudSyncIcon, ExclamationIcon, SpinnerIcon } from './icons'
 import { TooltipButton } from './TooltipButton'
 
 const labels = { pending: '未同步', changed: '待更新', synced: '已同步', syncing: '同步中', error: '同步失败' }
@@ -23,19 +23,21 @@ export default function TaskCloudSyncButton({ task }: { task: TaskRecord }) {
   const status = useSyncStatus((s) => getTaskCloudSyncStatus(task.id, hash, images, scopeKey, s))
   const active = isTaskActive(task)
   const ready = config.enabled && !validateSyncConnectionConfig(config)
+  const synced = ready && status === 'synced'
   const tooltip = active ? '任务完成后可同步'
     : !ready ? '打开云同步设置'
+      : synced ? '已同步'
       : busy ? '正在执行数据操作，请稍后再试'
         : `${labels[status]}，点击同步此任务及其引用图片`
   const color = status === 'synced' ? 'text-tone-green'
     : status === 'error' ? 'text-tone-red' : 'text-fg-faint hover:text-tone-blue'
-  const Icon = status === 'syncing' ? SpinnerIcon : status === 'synced' ? CheckIcon : status === 'error' ? ExclamationIcon : CloudSyncIcon
+  const Icon = status === 'syncing' ? SpinnerIcon : status === 'error' ? ExclamationIcon : CloudSyncIcon
 
   return (
     <TooltipButton
       tooltip={tooltip}
       ariaLabel={ready ? `同步此任务：${labels[status]}` : '配置任务云同步'}
-      disabled={active || busy}
+      disabled={active || busy || synced}
       stopPropagation
       onClick={() => {
         if (!ready) {
@@ -44,7 +46,7 @@ export default function TaskCloudSyncButton({ task }: { task: TaskRecord }) {
         }
         void syncCloudData({ reason: 'manual', taskIds: [task.id] })
       }}
-      className={`flex items-center gap-1 rounded-md px-1.5 py-1.5 text-[11px] whitespace-nowrap hover:bg-fill transition disabled:opacity-50 ${color}`}
+      className={`flex items-center gap-1 rounded-md px-1.5 py-1.5 text-[11px] whitespace-nowrap hover:bg-fill transition ${synced ? '' : 'disabled:opacity-50'} ${color}`}
     >
       <Icon className={`h-3.5 w-3.5 ${status === 'syncing' ? 'animate-spin' : ''}`} />
     </TooltipButton>

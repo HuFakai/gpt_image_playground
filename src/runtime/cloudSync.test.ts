@@ -166,6 +166,70 @@ describe('cloudSync end-to-end incremental sync', () => {
     vi.clearAllMocks()
   })
 
+  it('skips all remote requests when a selected task and its images are already synced', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('already-synced', 'original', ['img1'], 100)
+    mockDb.tasks.set(first.id, first)
+    mockDb.images.set('img1', { id: 'img1', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first] })
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(true)
+    const calls = (['get', 'put', 'head', 'list', 'delete'] as const).map((method) => vi.spyOn(remote, method))
+    try {
+      const result = await syncCloudData({ storageOverride: remote, taskIds: [first.id] })
+      expect(result).toMatchObject({ synced: true, uploadedTasks: 0, uploadedImages: 0 })
+      for (const call of calls) expect(call).not.toHaveBeenCalled()
+    } finally {
+      for (const call of calls) call.mockRestore()
+    }
+  })
+
+  it('uploads original image bytes after downloading a synced image, without forwarding its source URL', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('reference-source', 'original', ['synced-reference'], 100)
+    const sourceUrl = 'https://private-dav.example/dav/protected-reference.png'
+    mockDb.tasks.set(first.id, first)
+    mockDb.images.set('synced-reference', { id: 'synced-reference', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first], imageSourceUrls: { 'synced-reference': sourceUrl } })
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(true)
+
+    mockDb.tasks.clear()
+    mockDb.images.clear()
+    mockDb.syncState = null
+    useStore.setState({ tasks: [], imageSourceUrls: {} })
+    const cache = await import('../lib/imageCache')
+    cache.clearImageCaches()
+    expect((await syncCloudData({ storageOverride: remote })).downloadedImages).toBe(1)
+    expect(useStore.getState().imageSourceUrls['synced-reference']).toBe(sourceUrl)
+    const dataUrl = await cache.ensureImageCached('synced-reference')
+    expect(dataUrl).toBe(IMG_PNG_1)
+
+    const api = await import('../providers/registry')
+    const fetch = globalThis.fetch
+    const requests: RequestInit[] = []
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      if (String(url).startsWith('data:')) return fetch(url, init)
+      expect(String(url)).toMatch(/\/images\/edits$/)
+      requests.push(init!)
+      return Promise.resolve(new Response(JSON.stringify({ data: [{ b64_json: 'aW1hZ2U=' }] })))
+    })
+    try {
+      await api.callImageApi({
+        settings: { ...DEFAULT_SETTINGS, apiKey: 'test-key', model: 'gpt-image-2.6' },
+        prompt: 'Keep the reference composition', params: DEFAULT_PARAMS,
+        inputImageDataUrls: [dataUrl!], inputImageUrls: [sourceUrl],
+      })
+      const body = requests[0].body as FormData
+      const image = body.get('image') as File
+      expect(image.type).toBe('image/png')
+      expect(new Uint8Array(await image.arrayBuffer())).toEqual(Uint8Array.from(atob(IMG_PNG_1.split(',')[1]), (char) => char.charCodeAt(0)))
+      expect(Array.from(body.values()).filter((value) => typeof value === 'string').join()).not.toContain(sourceUrl)
+      expect(fetchMock.mock.calls.some(([url]) => String(url) === sourceUrl)).toBe(false)
+    } finally {
+      fetchMock.mockRestore()
+      cache.clearImageCaches()
+    }
+  })
+
   it('preserves edits, new running tasks and deletions made during background uploads', async () => {
     const remote = createMemoryStorage()
     const first = makeTask('first', 'original', ['img1'], 100)

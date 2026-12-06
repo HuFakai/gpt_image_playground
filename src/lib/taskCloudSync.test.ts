@@ -21,8 +21,9 @@ describe('task cloud sync status', () => {
 
   it('keeps unrelated tasks out of the active and failed states', () => {
     expect(getTaskCloudSyncStatus('t1', 'hash', ['img1'], 'cloud-a', snapshot({ syncing: true, activeTaskIds: ['t2'] }))).toBe('synced')
-    expect(getTaskCloudSyncStatus('t1', 'hash', ['img1'], 'cloud-a', snapshot({ syncing: true, activeTaskIds: ['t1'] }))).toBe('syncing')
-    expect(getTaskCloudSyncStatus('t1', 'hash', ['img1'], 'cloud-a', snapshot({ syncing: true, activeTaskIds: null }))).toBe('syncing')
+    expect(getTaskCloudSyncStatus('t1', 'hash', ['img1'], 'cloud-a', snapshot({ syncing: true, activeTaskIds: ['t1'] }))).toBe('synced')
+    expect(getTaskCloudSyncStatus('t1', 'hash', ['img1'], 'cloud-a', snapshot({ syncing: true, activeTaskIds: null }))).toBe('synced')
+    expect(getTaskCloudSyncStatus('t1', 'edited', ['img1'], 'cloud-a', snapshot({ syncing: true, activeTaskIds: null }))).toBe('syncing')
     expect(getTaskCloudSyncStatus('t1', 'edited', ['img1'], 'cloud-a', snapshot({ failedTaskIds: ['t1'] }))).toBe('error')
     expect(getTaskCloudSyncStatus('t1', 'hash', ['img1'], 'cloud-a', snapshot({ failedTaskIds: ['t1'] }))).toBe('synced')
   })

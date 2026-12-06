@@ -42,12 +42,13 @@ export async function runExclusiveDataOperation<T>(
   mode: DataOperationMode,
   run: () => Promise<T>,
   onBusy: () => T,
+  background = false,
 ): Promise<T> {
   if (useSettingsDataTransfer.getState().mode) return onBusy()
-  useSettingsDataTransfer.setState({ mode })
+  useSettingsDataTransfer.setState({ mode, background })
   try {
     return await trackDataTransfer(run)
   } finally {
-    useSettingsDataTransfer.setState({ mode: null })
+    useSettingsDataTransfer.setState({ mode: null, background: false })
   }
 }

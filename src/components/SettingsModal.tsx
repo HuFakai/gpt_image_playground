@@ -49,7 +49,7 @@ export default function SettingsModal() {
   const [providerEditor, setProviderEditor] = useState<{ provider: CustomProviderDefinition | null } | null>(null)
   const [activeTab, setActiveTab] = useState<SettingsTab>('api')
   const [dataOptions, setDataOptions] = useState(DEFAULT_DATA_OPTIONS)
-  const dataTransferMode = useSettingsDataTransfer((s) => s.mode)
+  const dataTransferMode = useSettingsDataTransfer((s) => s.mode === 'sync' && s.background ? null : s.mode)
   const [copyImportUrlProfile, setCopyImportUrlProfile] = useState<ApiProfile | null>(null)
 
   const apiProxyConfig = readClientDevProxyConfig()
