@@ -26,7 +26,7 @@ export default function TaskCloudSyncButton({ task }: { task: TaskRecord }) {
   const tooltip = active ? '任务完成后可同步'
     : !ready ? '打开云同步设置'
       : busy ? '正在执行数据操作，请稍后再试'
-        : '上传此任务及其引用图片，并接收云端更新'
+        : `${labels[status]}，点击同步此任务及其引用图片`
   const color = status === 'synced' ? 'text-tone-green'
     : status === 'error' ? 'text-tone-red' : 'text-fg-faint hover:text-tone-blue'
   const Icon = status === 'syncing' ? SpinnerIcon : status === 'synced' ? CheckIcon : status === 'error' ? ExclamationIcon : CloudSyncIcon
@@ -47,7 +47,6 @@ export default function TaskCloudSyncButton({ task }: { task: TaskRecord }) {
       className={`flex items-center gap-1 rounded-md px-1.5 py-1.5 text-[11px] whitespace-nowrap hover:bg-fill transition disabled:opacity-50 ${color}`}
     >
       <Icon className={`h-3.5 w-3.5 ${status === 'syncing' ? 'animate-spin' : ''}`} />
-      <span>{active ? '待完成' : !config.enabled ? '未启用' : labels[status]}</span>
     </TooltipButton>
   )
 }

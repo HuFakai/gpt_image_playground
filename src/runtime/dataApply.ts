@@ -7,12 +7,14 @@ import { scheduleMissingThumbnailBackfill } from '../lib/imageCache'
 import { cleanStaleAgentInputDrafts, normalizeAgentInputDrafts, restoreAgentDraftsAfterImport } from '../lib/inputDraftState'
 import { getPresetProfile, getPresetProfileIds, getPresetProviderIds, isPresetConfigOnlyEnabled, isPresetConfigParamsLocked } from '../lib/presetConfig'
 import { isPrivacyHiddenConversation, isPrivacyHiddenTask } from '../lib/privacyMode'
+import { preserveSyncLocalChanges } from '../lib/syncLocalChanges'
 import { validateCustomProviderIds } from '../providers/customProviderSchema'
 import { skipSupportPromptForImportedData } from '../store/helpers'
 import { flushAgentConversations, getPersistableTask } from '../store/persistence'
 import { useStore } from '../store/state'
 
 export interface ApplyTaskDomainOptions {
+  preserveLocalChangesSince?: Pick<ReturnType<typeof useStore.getState>, 'tasks' | 'favoriteCollections' | 'defaultFavoriteCollectionId' | 'agentConversations'>
   tasks: TaskRecord[]
   tasksToPut: TaskRecord[]
   deletedTaskIds?: string[]
@@ -51,17 +53,25 @@ export async function applyTaskDomainState(options: ApplyTaskDomainOptions): Pro
     await commitTaskDeletion(deletedTaskIds, tasksToWrite, [])
   }
 
-  const finalFavoriteIds = new Set(normalizedFavorites.collections.map((c) => c.id))
-  const isValidFavoriteViewId = (id: string | null) => Boolean(id && (id === ALL_FAVORITES_COLLECTION_ID || finalFavoriteIds.has(id)))
   const incomingConversations = options.agentConversations
   const draftSource = options.draftSourceConversations ?? incomingConversations
 
   useStore.setState((s) => {
+    const snapshot = options.preserveLocalChangesSince
+    const currentFavorites = snapshot ? normalizeLoadedFavoriteState(
+      preserveSyncLocalChanges(finalTasks, snapshot.tasks, s.tasks),
+      preserveSyncLocalChanges(normalizedFavorites.collections, snapshot.favoriteCollections, s.favoriteCollections),
+      snapshot.defaultFavoriteCollectionId === s.defaultFavoriteCollectionId ? normalizedFavorites.defaultFavoriteCollectionId : s.defaultFavoriteCollectionId,
+    ) : normalizedFavorites
+    const currentTasks = currentFavorites.tasks
+    const currentFavoriteIds = new Set(currentFavorites.collections.map((item) => item.id))
+    const validFavorite = (id: string | null) => Boolean(id && (id === ALL_FAVORITES_COLLECTION_ID || currentFavoriteIds.has(id)))
+    const currentConversations = snapshot ? preserveSyncLocalChanges(incomingConversations, snapshot.agentConversations, s.agentConversations) : incomingConversations
     // 保留用户尚未发送消息的新空对话，避免丢失正在编写的草稿
     const keptEmptyConversations = s.agentConversations.filter(
-      (conv) => isEmptyAgentConversation(conv) && !incomingConversations.some((item) => item.id === conv.id),
+      (conv) => isEmptyAgentConversation(conv) && !currentConversations.some((item) => item.id === conv.id),
     )
-    const nextConversations = [...incomingConversations, ...keptEmptyConversations]
+    const nextConversations = [...currentConversations, ...keptEmptyConversations]
 
     const nextPrivacyMode = s.privacyMode
       ? (() => {
@@ -89,7 +99,7 @@ export async function applyTaskDomainState(options: ApplyTaskDomainOptions): Pro
     const visible = nextConversations.filter((item) => !isPrivacyHiddenConversation(nextPrivacyMode, item))
     const visibleIds = new Set(visible.map((item) => item.id))
     const visibleTaskIds = new Set(
-      finalTasks.filter((task) => !isPrivacyHiddenTask(nextPrivacyMode, task)).map((task) => task.id),
+      currentTasks.filter((task) => !isPrivacyHiddenTask(nextPrivacyMode, task)).map((task) => task.id),
     )
     const previousActiveId = s.activeAgentConversationId
     const activeAgentConversationId = previousActiveId && visibleIds.has(previousActiveId)
@@ -107,7 +117,7 @@ export async function applyTaskDomainState(options: ApplyTaskDomainOptions): Pro
     )
 
     const nextSelectedTaskIds = s.selectedTaskIds.filter((id) => visibleTaskIds.has(id))
-    const nextSelectedFavIds = s.selectedFavoriteCollectionIds.filter((id) => isValidFavoriteViewId(id))
+    const nextSelectedFavIds = s.selectedFavoriteCollectionIds.filter((id) => validFavorite(id))
     const nextFavoritePickerTaskIds = s.favoritePickerTaskIds
       ? (() => {
           const kept = s.favoritePickerTaskIds.filter((id) => visibleTaskIds.has(id))
@@ -116,10 +126,10 @@ export async function applyTaskDomainState(options: ApplyTaskDomainOptions): Pro
       : null
 
     return {
-      tasks: finalTasks,
-      favoriteCollections: normalizedFavorites.collections,
-      defaultFavoriteCollectionId: normalizedFavorites.defaultFavoriteCollectionId,
-      activeFavoriteCollectionId: isValidFavoriteViewId(s.activeFavoriteCollectionId)
+      tasks: currentTasks,
+      favoriteCollections: currentFavorites.collections,
+      defaultFavoriteCollectionId: currentFavorites.defaultFavoriteCollectionId,
+      activeFavoriteCollectionId: validFavorite(s.activeFavoriteCollectionId)
         ? s.activeFavoriteCollectionId
         : null,
       selectedTaskIds: nextSelectedTaskIds,

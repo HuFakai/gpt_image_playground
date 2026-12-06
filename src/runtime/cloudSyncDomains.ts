@@ -22,6 +22,8 @@ import {
   isPresetProviderDeletionPrevented,
 } from '../lib/presetConfig'
 import { sha256HexAsync } from '../lib/syncCrypto'
+import { preserveSyncLocalChanges } from '../lib/syncLocalChanges'
+import { isTaskActive } from '../lib/taskState'
 import {
   blobHashToRemoteKey,
   diffEntityMap,
@@ -59,6 +61,7 @@ import {
 } from './dataApply'
 
 export interface TaskDomainApplyPayload {
+  localSnapshot: Pick<ReturnType<typeof useStore.getState>, 'tasks' | 'favoriteCollections' | 'defaultFavoriteCollectionId' | 'agentConversations'>
   tasks: TaskRecord[]
   tasksToPut: TaskRecord[]
   deletedTaskIds: string[]
@@ -153,11 +156,12 @@ export async function reconcileTaskDomainAndImages({
   selectedTaskIds?: Set<string>
   onBlobConfirmed?: () => Promise<void>
 }): Promise<TaskDomainReconcileResult> {
+  const localSnapshot = useStore.getState()
   const storedTasks = (await getAllTasks())
-    .filter((task) => task.status !== 'running')
+    .filter((task) => !isTaskActive(task))
     .map(getPersistableTask)
   const storedConversations = getPersistableAgentConversations(
-    normalizeAgentConversations(await getAllAgentConversations()).filter((conv) => !isEmptyAgentConversation(conv)),
+    normalizeAgentConversations(await getAllAgentConversations()).filter((conv) => !isEmptyAgentConversation(conv) && !conv.rounds.some((round) => round.status === 'running')),
   )
   const localTaskMap = Object.fromEntries(storedTasks.map((t) => [t.id, t]))
   if (selectedTaskIds && Array.from(selectedTaskIds).some((id) => !localTaskMap[id])) {
@@ -412,6 +416,7 @@ export async function reconcileTaskDomainAndImages({
       agentConversations: convRes.baseline,
     },
     applyPayload: {
+      localSnapshot,
       tasks: mergedTasksList,
       tasksToPut,
       deletedTaskIds,
@@ -438,14 +443,26 @@ export async function reconcileTaskDomainAndImages({
 }
 
 export async function applySyncedTaskDomain(payload: TaskDomainApplyPayload): Promise<void> {
+  const current = useStore.getState()
+  const taskMap = new Map(preserveSyncLocalChanges(payload.tasks, payload.localSnapshot.tasks, current.tasks).map((task) => [task.id, task]))
+  for (const task of current.tasks) {
+    if (isTaskActive(task)) taskMap.set(task.id, task)
+  }
+  const conversations = new Map(preserveSyncLocalChanges(payload.agentConversations, payload.localSnapshot.agentConversations, current.agentConversations).map((conv) => [conv.id, conv]))
+  for (const conv of current.agentConversations) {
+    if (conv.rounds.some((round) => round.status === 'running')) conversations.set(conv.id, conv)
+  }
+  const agentConversations = Array.from(conversations.values())
+  const conversationIds = new Set(agentConversations.map((item) => item.id))
   await applyTaskDomainState({
-    tasks: payload.tasks,
-    tasksToPut: payload.tasksToPut,
-    deletedTaskIds: payload.deletedTaskIds,
-    favoriteCollections: payload.favoriteCollections,
-    defaultFavoriteCollectionId: payload.defaultFavoriteCollectionId,
-    agentConversations: payload.agentConversations,
-    deletedConversationIds: payload.deletedConversationIds,
+    tasks: Array.from(taskMap.values()).sort((a, b) => b.createdAt - a.createdAt),
+    tasksToPut: payload.tasksToPut.flatMap((task) => taskMap.has(task.id) ? [taskMap.get(task.id)!] : []),
+    deletedTaskIds: payload.deletedTaskIds.filter((id) => !taskMap.has(id)),
+    favoriteCollections: preserveSyncLocalChanges(payload.favoriteCollections, payload.localSnapshot.favoriteCollections, current.favoriteCollections),
+    defaultFavoriteCollectionId: current.defaultFavoriteCollectionId === payload.localSnapshot.defaultFavoriteCollectionId ? payload.defaultFavoriteCollectionId : current.defaultFavoriteCollectionId,
+    agentConversations,
+    deletedConversationIds: payload.deletedConversationIds.filter((id) => !conversationIds.has(id)),
+    preserveLocalChangesSince: current,
     hiddenTaskIdsToAdd: payload.remoteUpdatedTaskIds,
     hiddenConversationIdsToAdd: payload.remoteUpdatedConversationIds,
     imageSourceUrlsPatch: payload.imageSourceUrlsPatch,
@@ -599,25 +616,32 @@ export function reconcileSettingsDomain({
 export function applySyncedSettingsAndCalibrateBaseline(
   mergedSettings: AppSettings,
   baseline: SyncBaseline,
+  previousSettings: AppSettings,
 ): SyncBaseline {
+  const currentSettings = normalizeSettings(useStore.getState().settings)
+  const previous = normalizeSettings(previousSettings)
+  const localChanges = Object.fromEntries(Object.entries(currentSettings).filter(([key, value]) => key !== 'profiles' && key !== 'customProviders'
+    && hashEntity(value ?? null) !== hashEntity(previous[key as keyof AppSettings] ?? null)))
+  const profiles = preserveSyncLocalChanges(mergedSettings.profiles, previous.profiles, currentSettings.profiles)
+  const customProviders = preserveSyncLocalChanges(mergedSettings.customProviders, previous.customProviders, currentSettings.customProviders)
   syncPresetVisibility(
     Object.entries(baseline.profiles).map(([id, entry]) => [id, Boolean(entry.deleted)]),
     Object.entries(baseline.customProviders).map(([id, entry]) => [id, Boolean(entry.deleted)]),
   )
-  useStore.getState().setSettings(mergedSettings)
+  useStore.getState().setSettings({ ...mergedSettings, ...localChanges, profiles, customProviders })
   const settled = normalizeSettings(useStore.getState().settings)
 
   const calibratedProfiles = { ...baseline.profiles }
   for (const profile of settled.profiles) {
     const existing = calibratedProfiles[profile.id]
-    if (existing) {
+    if (existing && hashEntity(previous.profiles.find((item) => item.id === profile.id) ?? null) === hashEntity(currentSettings.profiles.find((item) => item.id === profile.id) ?? null)) {
       calibratedProfiles[profile.id] = { hlc: existing.hlc, hash: hashEntity(stripProfileDefaultFlag(profile)) }
     }
   }
   const calibratedProviders = { ...baseline.customProviders }
   for (const provider of settled.customProviders) {
     const existing = calibratedProviders[provider.id]
-    if (existing) {
+    if (existing && hashEntity(previous.customProviders.find((item) => item.id === provider.id) ?? null) === hashEntity(currentSettings.customProviders.find((item) => item.id === provider.id) ?? null)) {
       calibratedProviders[provider.id] = { hlc: existing.hlc, hash: hashEntity(provider) }
     }
   }
@@ -625,8 +649,8 @@ export function applySyncedSettingsAndCalibrateBaseline(
     ...baseline,
     profiles: calibratedProfiles,
     customProviders: calibratedProviders,
-    settingsPrefs: baseline.settingsPrefs
+    settingsPrefs: baseline.settingsPrefs && hashEntity(extractSyncSettingsPreferences(previous)) === hashEntity(extractSyncSettingsPreferences(currentSettings))
       ? { ...baseline.settingsPrefs, hash: hashEntity(extractSyncSettingsPreferences(settled)) }
-      : undefined,
+      : baseline.settingsPrefs,
   }
 }

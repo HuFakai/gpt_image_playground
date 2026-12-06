@@ -46,6 +46,28 @@ describe('task retry', () => {
     })
   })
 
+  it.each([1, 2, 10])('sends all %s reference images through task persistence and the real OpenAI adapter', async (count) => {
+    const real = await vi.importActual<typeof import('../providers/registry')>('../providers/registry')
+    const originalFetch = globalThis.fetch
+    const images = Array.from({ length: count }, (_, idx) => ({ id: `request-ref-${idx}`, dataUrl: `data:image/png;base64,${btoa(`reference-${idx}`)}` }))
+    for (const img of images) await putImage({ ...img, source: 'upload', createdAt: 1 })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => String(url).startsWith('data:')
+      ? originalFetch(url, init) : Promise.resolve(new Response(JSON.stringify({ data: [{ b64_json: 'aW1hZ2U=' }] }))))
+    try {
+      useStore.setState({ appMode: 'gallery', prompt: 'Keep the reference composition', inputImages: images, params: { ...DEFAULT_PARAMS } })
+      vi.mocked(callImageApi).mockImplementationOnce(real.callImageApi)
+      const [id] = await submitTask()
+      await waitForTaskSettled(id)
+      const [url, init] = fetchMock.mock.calls.find(([, request]) => request?.body instanceof FormData)!
+      expect(String(url)).toMatch(/\/images\/edits$/)
+      const files = (init!.body as FormData).getAll(count === 1 ? 'image' : 'image[]') as File[]
+      expect(await Promise.all(files.map((file) => file.text()))).toEqual(images.map((_, idx) => `reference-${idx}`))
+      expect(useStore.getState().tasks.find((item) => item.id === id)?.inputImageIds).toEqual(images.map((img) => img.id))
+    } finally {
+      fetchMock.mockRestore()
+    }
+  })
+
   it('persists prompt hints and clears them when retrying without hints', async () => {
     const hints = { prefix: '生成图像：', suffix: '请使用 google:search 搜索相关信息。' }
     useStore.setState({ appMode: 'gallery', prompt: 'example', inputImages: [], params: { ...DEFAULT_PARAMS } })

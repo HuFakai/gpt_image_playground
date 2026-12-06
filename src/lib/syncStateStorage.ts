@@ -271,10 +271,21 @@ export async function refreshSyncStatusFromStorage(): Promise<void> {
   publishSyncStatus(await loadLocalSyncState({ createIfMissing: false }))
 }
 
-export function saveLocalSyncState(state: LocalSyncState): Promise<void> {
+export function saveLocalSyncState(state: LocalSyncState, previous?: LocalSyncState): Promise<void> {
   return enqueueStateTask(async () => {
-    await writeRaw(JSON.stringify(state))
-    publishSyncStatus(state)
+    const current = previous ? parseSyncState((await readRaw(true)).raw) : null
+    const pendingDeletes = { ...state.pendingDeletes }
+    if (current && current.scopeKey === state.scopeKey) {
+      for (const type of Object.keys(pendingDeletes) as SyncDeleteEntityType[]) {
+        pendingDeletes[type] = { ...pendingDeletes[type] }
+        for (const [id, hlc] of Object.entries(current.pendingDeletes[type])) {
+          if (hlc !== previous!.pendingDeletes[type][id]) pendingDeletes[type][id] = hlc
+        }
+      }
+    }
+    const next = { ...state, pendingDeletes, lastHlc: current?.scopeKey === state.scopeKey && current.lastHlc && (!state.lastHlc || current.lastHlc > state.lastHlc) ? current.lastHlc : state.lastHlc }
+    await writeRaw(JSON.stringify(next))
+    publishSyncStatus(next)
   })
 }
 
@@ -290,7 +301,7 @@ export function recordSyncDeletion(entityType: SyncDeleteEntityType, ids: Iterab
       let changed = false
       const nextMap = { ...current.pendingDeletes[entityType] }
       for (const id of uniqueIds) {
-        if (!(id in current.baseline[entityType])) continue
+        if (!(id in current.baseline[entityType]) && !useSyncStatus.getState().syncing) continue
         if (nextMap[id]) continue
         hlc = nextHlc(hlc, current.deviceId)
         nextMap[id] = hlc

@@ -149,6 +149,7 @@ describe('cloudSync end-to-end incremental sync', () => {
     window.localStorage.clear()
     useStore.setState({
       tasks: [],
+      batchProgress: null,
       agentConversations: [],
       favoriteCollections: [{ id: 'default', name: '默认收藏夹', createdAt: 1, updatedAt: 1 }],
       defaultFavoriteCollectionId: 'default',
@@ -163,6 +164,102 @@ describe('cloudSync end-to-end incremental sync', () => {
   afterEach(() => {
     setPresetConfig(null)
     vi.clearAllMocks()
+  })
+
+  it('preserves edits, new running tasks and deletions made during background uploads', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('first', 'original', ['img1'], 100)
+    const removed = makeTask('removed', 'delete me', ['img1'], 90)
+    mockDb.tasks.set(first.id, first)
+    mockDb.tasks.set(removed.id, removed)
+    mockDb.images.set('img1', { id: 'img1', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first, removed] })
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(true)
+
+    const published = { ...first, prompt: 'published' }
+    const edited = { ...first, prompt: 'edited during upload' }
+    const running = { ...makeTask('new', 'new task', [], 200), status: 'running' as const, finishedAt: null }
+    mockDb.tasks.set(first.id, published)
+    useStore.setState({ tasks: [published, removed] })
+    const put = remote.put.bind(remote)
+    let changed = false
+    remote.put = async (...args) => {
+      if (!changed && args[0].startsWith('tasks/deltas/')) {
+        changed = true
+        expect(useDataProgress.getState().progress?.background).toBe(true)
+        mockDb.tasks.set(first.id, edited)
+        mockDb.tasks.set(running.id, running)
+        mockDb.tasks.delete(removed.id)
+        useStore.setState({ tasks: [running, edited] })
+        await recordSyncDeletion('tasks', [removed.id])
+      }
+      return put(...args)
+    }
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(true)
+    expect(useStore.getState().tasks.map((item) => [item.id, item.prompt])).toEqual([[running.id, running.prompt], [edited.id, edited.prompt]])
+    expect(mockDb.tasks.get(first.id)?.prompt).toBe(edited.prompt)
+    expect(JSON.parse(mockDb.syncState!).pendingDeletes.tasks[removed.id]).toBeTruthy()
+    expect((await syncCloudData({ storageOverride: remote })).uploadedTasks).toBe(1)
+    expect(useStore.getState().tasks.find((item) => item.id === running.id)?.status).toBe('running')
+    expect(JSON.parse(mockDb.syncState!).pendingDeletes.tasks).toEqual({})
+  })
+
+  it('reports background sync failures with a toast without opening a dialog', async () => {
+    const remote = createMemoryStorage()
+    remote.get = async () => { throw new Error('network unavailable') }
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(false)
+    expect(useStore.getState().confirmDialog).toBeNull()
+    expect(useStore.getState().toast?.message).toContain('network unavailable')
+    expect(useDataProgress.getState().progress).toBeNull()
+  })
+
+  it('keeps settings edited while a configuration delta is being published', async () => {
+    const remote = createMemoryStorage()
+    const config = { ...TEST_SYNC_CONFIG, syncSettings: true }
+    const initial = { ...DEFAULT_SETTINGS, profiles: DEFAULT_SETTINGS.profiles.map((profile) => ({ ...profile, apiKey: 'initial' })) }
+    useStore.setState({ settings: initial })
+    const put = remote.put.bind(remote)
+    let changed = false
+    remote.put = async (...args) => {
+      if (!changed && args[0].startsWith('settings/deltas/')) {
+        changed = true
+        useStore.getState().setSettings({
+          profiles: initial.profiles.map((profile) => ({ ...profile, apiKey: 'edited' })),
+          allowPromptRewrite: !initial.allowPromptRewrite,
+        })
+      }
+      return put(...args)
+    }
+    expect((await syncCloudData({ configOverride: config, storageOverride: remote })).synced).toBe(true)
+    expect(useStore.getState().settings.profiles[0].apiKey).toBe('edited')
+    expect(useStore.getState().settings.allowPromptRewrite).toBe(!initial.allowPromptRewrite)
+    const published = (await remote.list('settings/deltas')).length
+    expect((await syncCloudData({ configOverride: config, storageOverride: remote })).synced).toBe(true)
+    expect((await remote.list('settings/deltas')).length).toBe(published + 1)
+  })
+
+  it('retains a deletion made before the first sync has published its baseline', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('first', 'original', ['img1'], 100)
+    mockDb.tasks.set(first.id, first)
+    mockDb.images.set('img1', { id: 'img1', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first] })
+    const put = remote.put.bind(remote)
+    let changed = false
+    remote.put = async (...args) => {
+      if (!changed && args[0].startsWith('blobs/')) {
+        changed = true
+        useStore.setState({ tasks: [] })
+        mockDb.tasks.delete(first.id)
+        await recordSyncDeletion('tasks', [first.id])
+      }
+      return put(...args)
+    }
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(true)
+    expect(useStore.getState().tasks).toEqual([])
+    expect(JSON.parse(mockDb.syncState!).pendingDeletes.tasks[first.id]).toBeTruthy()
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(true)
+    expect(JSON.parse(mockDb.syncState!).pendingDeletes.tasks).toEqual({})
   })
 
   it('merges concurrent tasks across two devices incrementally without overwriting and deduplicates blobs', async () => {
@@ -542,11 +639,11 @@ describe('cloudSync end-to-end incremental sync', () => {
     expect(useStore.getState().tasks).toHaveLength(25)
   })
 
-  it('blocks sync during active batch queue and preserves unsent Agent draft while cleaning stale selection', async () => {
+  it('syncs during an active batch queue and preserves unsent Agent draft while cleaning stale selection', async () => {
     const remote = createMemoryStorage()
     useStore.setState({ batchProgress: { total: 3, started: 1, finished: 1 } })
-    const blocked = await syncCloudData({ reason: 'manual', configOverride: TEST_SYNC_CONFIG, storageOverride: remote })
-    expect(blocked.synced).toBe(false)
+    const background = await syncCloudData({ reason: 'manual', configOverride: TEST_SYNC_CONFIG, storageOverride: remote })
+    expect(background.synced).toBe(true)
 
     // 结束批量，模拟用户在 Agent 新对话中写好未发送草稿，同时选中了一个将被远端删除的任务
     useStore.setState({
@@ -747,8 +844,9 @@ describe('cloudSync end-to-end incremental sync', () => {
 
       const res = await lockedSync({ reason: 'manual', configOverride: withSettingsConfig, storageOverride: remote })
       expect(res.synced).toBe(false)
-      expect(lockedStore.getState().confirmDialog?.message).toContain('服务商或接口地址与当前部署锁定的预置配置不一致')
-      expect(lockedStore.getState().confirmDialog?.message).toContain('取消勾选「包含配置」')
+      expect(lockedStore.getState().confirmDialog).toBeNull()
+      expect(lockedStore.getState().toast?.message).toContain('服务商或接口地址与当前部署锁定的预置配置不一致')
+      expect(lockedStore.getState().toast?.message).toContain('取消勾选「包含配置」')
     } finally {
       vi.unstubAllEnvs()
       vi.resetModules()
@@ -849,7 +947,7 @@ describe('cloudSync end-to-end incremental sync', () => {
       lock: { action: 'sync', deviceId: 'other-device', lockedAt: Date.now() },
     })))
     expect((await syncCloudData({ reason: 'manual', configOverride: TEST_SYNC_CONFIG, storageOverride: remote })).synced).toBe(false)
-    expect(useStore.getState().confirmDialog?.message).toContain('另一台设备正在同步')
+    expect(useStore.getState().toast?.message).toContain('另一台设备正在同步')
     expect((await cleanupUnusedCloudImages({ configOverride: TEST_SYNC_CONFIG, storageOverride: remote })).cleaned).toBe(false)
     expect((await clearCloudSyncData({ configOverride: TEST_SYNC_CONFIG, storageOverride: remote })).cleared).toBe(false)
 

@@ -312,7 +312,7 @@ export interface AppState {
 
   // 提示
   toast: { message: string; type: ToastType } | null
-  showToast: (message: string, type?: ToastType) => void
+  showToast: (message: string, type?: ToastType, preserveDetail?: boolean) => void
 
   // 确认弹窗
   confirmDialog: {
@@ -943,8 +943,8 @@ export const useStore = create<AppState>()(
 
       // 提示
       toast: null,
-      showToast: (message, type = 'info') => {
-        const toastMessage = getToastMessage(message, type)
+      showToast: (message, type = 'info', preserveDetail = false) => {
+        const toastMessage = preserveDetail ? message : getToastMessage(message, type)
         const toast = { message: toastMessage, type }
         set({ toast })
         setTimeout(() => {

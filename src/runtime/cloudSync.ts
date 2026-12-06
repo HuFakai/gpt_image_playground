@@ -23,7 +23,6 @@ import {
   flushPendingSyncStateWrites,
   generateSyncId,
   loadLocalSyncState,
-  publishSyncStatus,
   resetScopeIfChanged,
   resetSyncStateForScope,
   saveLocalSyncState,
@@ -92,6 +91,7 @@ async function runCloudSyncOperation<T>(opts: {
   storageOverride?: SyncStorage
   silent?: boolean
   progressTitle?: string
+  background?: boolean
   activeTaskMessage: string
   activeTaskToastType?: 'error' | 'info'
   emptyResult: T
@@ -108,14 +108,14 @@ async function runCloudSyncOperation<T>(opts: {
     if (!opts.silent) state.showToast(configError, 'error')
     return opts.emptyResult
   }
-  if (hasActiveDataOperations(state.tasks, state.agentConversations, state.batchProgress)) {
+  if (!opts.background && hasActiveDataOperations(state.tasks, state.agentConversations, state.batchProgress)) {
     state.showToast(opts.activeTaskMessage, opts.activeTaskToastType ?? 'error')
     return opts.emptyResult
   }
 
   return runExclusiveDataOperation('sync', () => runWithCrossTabSyncLock(async () => {
     useSyncStatus.setState({ syncing: true })
-    const signal = startDataProgress('sync', true, opts.progressTitle)
+    const signal = startDataProgress('sync', true, opts.progressTitle, opts.background)
     try {
       const storage = opts.storageOverride ?? createSyncStorage(config)
       const concurrency = normalizeSyncConcurrency(config.concurrency)
@@ -177,6 +177,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
     configOverride: options.configOverride,
     storageOverride: options.storageOverride,
     silent: reason !== 'manual',
+    background: true,
     activeTaskMessage: reason === 'manual'
       ? '有任务正在进行，完成或停止后再同步'
       : '有任务正在进行，已跳过启动自动同步',
@@ -194,7 +195,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
       }
 
       let localSync = resetScopeIfChanged(await loadLocalSyncState({ strict: true }), scopeKey)
-      publishSyncStatus(localSync)
+      await saveLocalSyncState(localSync, localSync)
       useSyncStatus.setState((status) => ({
         activeTaskIds: selectedTaskIds ? Array.from(selectedTaskIds) : null,
         failedTaskIds: selectedTaskIds ? status.failedTaskIds.filter((id) => !selectedTaskIds.has(id)) : [],
@@ -298,7 +299,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
               remoteVaultId: activeVaultId,
               remoteBlobsGcAt: activeBlobsGcAt,
               knownRemoteBlobs: Array.from(knownRemoteBlobs),
-            }),
+            }, localSync),
             favoriteCollections: latestStore.favoriteCollections,
             defaultFavoriteCollectionId: latestStore.defaultFavoriteCollectionId,
             imageSourceUrls: latestStore.imageSourceUrls,
@@ -363,7 +364,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
           await applySyncedTaskDomain(taskResult.applyPayload)
         }
         if (settingsResult?.mergedSettings) {
-          nextBaseline = applySyncedSettingsAndCalibrateBaseline(settingsResult.mergedSettings, nextBaseline)
+          nextBaseline = applySyncedSettingsAndCalibrateBaseline(settingsResult.mergedSettings, nextBaseline, latestStore.settings)
         }
 
         const uploadedTasks = taskResult?.uploadedTasks ?? 0
@@ -410,13 +411,16 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
             lastSyncAt: Date.now(),
             lastSyncSummary: summary,
           }
-          await saveLocalSyncState(nextState)
+          await saveLocalSyncState(nextState, localSync)
         }
 
         await persistSyncState()
 
         // 6. 后置维护（可取消，不影响已完成的同步）：清理本次删除释放的云端原图 + 定期压实快照
-        const cloudBlobsToDelete = taskResult?.cloudBlobsToDelete ?? []
+        const current = useStore.getState()
+        const referencedHashes = new Set(Array.from(collectReferencedImageIds(current.tasks, current.agentConversations))
+          .map((id) => (taskResult?.activeRemoteImages[id] ?? localSync.remoteImages[id])?.blobHash))
+        const cloudBlobsToDelete = (taskResult?.cloudBlobsToDelete ?? []).filter((hash) => !referencedHashes.has(hash))
         const taskDeltasCount = taskPull ? taskPull.activeDeltaPaths.length + (pushedTaskDeltaPath ? 1 : 0) : 0
         const settingsDeltasCount = settingsPull ? settingsPull.activeDeltaPaths.length + (pushedSettingsDeltaPath ? 1 : 0) : 0
         const needsTaskCompaction = taskDeltasCount >= COMPACTION_DELTA_THRESHOLD
@@ -510,16 +514,9 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
           ...(status.activeTaskIds ?? useStore.getState().tasks.filter((task) => task.status !== 'running').map((task) => task.id)),
         ])),
       }))
-      if (reason === 'manual') {
-        const dialog = createErrorDialog('云同步失败', err)
-        if (syncSettingsEnabled && err instanceof SettingsConflictError) {
-          dialog.message += '\n\n如需跳过配置仅同步历史数据，可在「设置 → 云同步」中取消勾选「包含配置」。'
-        }
-        useStore.getState().setConfirmDialog(dialog)
-      } else {
-        const detail = err instanceof Error ? err.message.trim() : String(err).trim()
-        useStore.getState().showToast(detail ? `启动自动同步失败：${detail}` : '启动自动同步失败', 'error')
-      }
+      const detail = err instanceof Error ? err.message.trim() : String(err).trim()
+      const hint = syncSettingsEnabled && err instanceof SettingsConflictError ? '可在「设置 → 云同步」中取消勾选「包含配置」后重试' : ''
+      useStore.getState().showToast([reason === 'manual' ? '云同步失败' : '启动自动同步失败', detail, hint].filter(Boolean).join('：'), 'error', true)
       return emptyResult
     },
   })

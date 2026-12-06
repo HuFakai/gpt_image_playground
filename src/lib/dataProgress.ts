@@ -13,9 +13,10 @@ export interface DataProgress {
   unit?: DataProgressUnit
   /** 当前阶段能否取消；导入/同步写入本地数据库后不可取消，避免留下半份数据 */
   cancelable: boolean
+  background?: boolean
 }
 
-// 独立的小 store，只有进度弹窗订阅，导出导入过程中不会让设置弹窗重渲染
+// 进度独立存储，避免逐张图片更新导致设置弹窗重渲染
 export const useDataProgress = create<{ progress: DataProgress | null }>(() => ({ progress: null }))
 
 // 设置中从点击导出导入/清空到结束（含选择保存位置）；隐私模式据此在传输期间保留设置弹窗
@@ -28,10 +29,10 @@ let controller: AbortController | null = null
 let lastEmitAt = 0
 
 /** 开始一次导出、导入或云同步操作，返回用于检查是否已取消的 signal */
-export function startDataProgress(mode: DataProgress['mode'], cancelable: boolean, title?: string) {
+export function startDataProgress(mode: DataProgress['mode'], cancelable: boolean, title?: string, background = false) {
   controller = new AbortController()
   lastEmitAt = Date.now()
-  useDataProgress.setState({ progress: { mode, ...(title ? { title } : {}), stage: '准备中', done: 0, total: 0, cancelable } })
+  useDataProgress.setState({ progress: { mode, ...(title ? { title } : {}), background, stage: '准备中', done: 0, total: 0, cancelable } })
   return controller.signal
 }
 

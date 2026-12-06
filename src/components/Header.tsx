@@ -4,6 +4,7 @@ import { setUpdateModalOpen, useReleaseUpdates } from '../hooks/useReleaseUpdate
 import { useTooltip } from '../hooks/useTooltip'
 import { detectOs } from '../lib/announcements'
 import { getPageScroller, getPageScrollTop } from '../lib/pageScroll'
+import { cancelDataProgress, useDataProgress } from '../lib/dataProgress'
 import { isIOS, isTauri } from '../lib/platform'
 import { isPresetConfigOnlyEnabled } from '../lib/presetConfig'
 import { RELEASES_PAGE_URL, shouldShowUpdate } from '../lib/releaseUpdates'
@@ -38,6 +39,7 @@ export default function Header() {
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const syncConfig = useStore((s) => s.syncConfig)
   const syncing = useSyncStatus((s) => s.syncing)
+  const canCancelSync = useDataProgress((s) => Boolean(s.progress?.background && s.progress.cancelable))
   const agentMobileHeaderVisible = useStore((s) => s.agentMobileHeaderVisible)
   const agentConversations = useStore((s) => s.agentConversations)
   const activeAgentConversationId = useStore((s) => s.activeAgentConversationId)
@@ -123,6 +125,10 @@ export default function Header() {
 
   const handleQuickSyncClick = () => {
     dismissAllTooltips()
+    if (syncing) {
+      cancelDataProgress()
+      return
+    }
     if (!canDirectSync) {
       setShowSettings(true, 'sync')
       return
@@ -328,10 +334,10 @@ export default function Header() {
             )}
             {syncConfig.enabled && (
               <TooltipButton
-                tooltip={canDirectSync ? '立即同步' : '配置云同步'}
-                ariaLabel="云同步"
+                tooltip={syncing ? canCancelSync ? '后台同步中，点击取消' : '正在保存同步结果' : canDirectSync ? '立即同步' : '配置云同步'}
+                ariaLabel={syncing && canCancelSync ? '取消云同步' : '云同步'}
                 onClick={handleQuickSyncClick}
-                disabled={syncing}
+                disabled={syncing && !canCancelSync}
                 className="p-2 rounded-lg hover:bg-fill transition-colors disabled:opacity-50"
               >
                 <CloudSyncIcon className={`w-5 h-5 text-fg-secondary ${syncing ? 'animate-pulse text-tone-blue' : ''}`} />

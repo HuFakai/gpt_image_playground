@@ -15,11 +15,11 @@ const MODE_TITLES = {
 
 const noop = () => {}
 
-/** 数据导出、导入与云同步的进度弹窗；导出导入超过 300ms 才显示，云同步立即显示并挂载到顶层弹窗层屏蔽页面交互。层级在设置与更新弹窗之上、确认框和 Toast 之下 */
+/** 数据操作进度弹窗；后台同步不占用弹窗层和键盘焦点。 */
 export default function DataProgressDialog() {
   const progress = useDataProgress((s) => s.progress)
-  const active = progress !== null
-  const immediate = progress?.mode === 'sync'
+  const active = progress !== null && !progress.background
+  const immediate = active && progress?.mode === 'sync'
   const [visible, setVisible] = useState(false)
   const [canceling, setCanceling] = useState(false)
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -39,7 +39,7 @@ export default function DataProgressDialog() {
     return () => window.clearTimeout(timer)
   }, [active, immediate])
 
-  const shown = Boolean(progress && visible)
+  const shown = active && visible
   const hasDialogRoot = typeof document !== 'undefined' && Boolean(document.getElementById('app-dialogs'))
   const layer = useDialogLayer(noop, 'app-dialogs', shown && hasDialogRoot)
 
@@ -70,7 +70,7 @@ export default function DataProgressDialog() {
     }
   }, [active, immediate])
 
-  if (!progress || !visible) return null
+  if (!progress || !shown) return null
   const percent = progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : null
   const count = !progress.unit || !progress.total
     ? ''

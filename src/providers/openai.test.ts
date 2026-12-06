@@ -17,6 +17,24 @@ const sseResponse = (body: string) => new Response(body, {
 })
 
 describe('callImageApi (OpenAI)', () => {
+  it.each([1, 2, 10])('preserves the bytes and order of %s reference images in edit requests', async (count) => {
+    const originalFetch = globalThis.fetch
+    const references = Array.from({ length: count }, (_, idx) => `data:image/png;base64,${btoa(`reference-${idx}`)}`)
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => String(url).startsWith('data:')
+      ? originalFetch(url, init) : Promise.resolve(jsonResponse({ data: [{ b64_json: 'aW1hZ2U=' }] })))
+    await callImageApi({
+      settings: { ...DEFAULT_SETTINGS, apiKey: 'test-key', model: 'gpt-image-2.6' },
+      prompt: 'Keep the reference composition', params: DEFAULT_PARAMS, inputImageDataUrls: references,
+    })
+    const [url, init] = fetchMock.mock.calls.find(([, request]) => request?.body instanceof FormData)!
+    expect(String(url)).toMatch(/\/images\/edits$/)
+    const body = init!.body as FormData
+    const images = body.getAll(count === 1 ? 'image' : 'image[]') as File[]
+    expect(images).toHaveLength(count)
+    expect(body.getAll(count === 1 ? 'image[]' : 'image')).toHaveLength(0)
+    expect(await Promise.all(images.map((file) => file.text()))).toEqual(references.map((_, idx) => `reference-${idx}`))
+    expect(images.map((file) => file.type)).toEqual(Array(count).fill('image/png'))
+  })
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllEnvs()
