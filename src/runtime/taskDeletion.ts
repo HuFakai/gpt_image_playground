@@ -14,6 +14,7 @@ import { putTask } from '../store/persistence'
 import { deleteUnreferencedImageIds, taskMatchesFilterStatus, taskHasOutputErrors } from '../store/helpers'
 import { agentRuntime, getAgentRoundControllerKey, markAgentTaskDeletedWhileRunning, scrubAgentOutputPayloadsForDeletedTasks, persistTaskDeletionCleanup, stopAgentImageTasks } from './agentHelpers'
 import { clearTaskExecution } from './taskRunner'
+import { scheduleCloudDeletionSync } from './cloudSyncDeletion'
 
 export type AgentDeletionResult = 'deleted' | 'deleted-with-warning' | 'running' | 'not-found'
 
@@ -103,10 +104,16 @@ export async function deleteAgentRoundAndTasks(conversationId: string, roundId: 
         agentEditingRoundId: nextEditId,
       }
     })
-    if (deleted && becameEmpty) void recordSyncDeletion('agentConversations', [conversationId])
+    if (deleted && becameEmpty) {
+      await recordSyncDeletion('agentConversations', [conversationId])
+      scheduleCloudDeletionSync()
+    }
   } catch (err) {
     if (!deleted) throw err
-    if (becameEmpty) void recordSyncDeletion('agentConversations', [conversationId])
+    if (becameEmpty) {
+      await recordSyncDeletion('agentConversations', [conversationId])
+      scheduleCloudDeletionSync()
+    }
     console.warn('Agent 轮次已删除，但持久化或图片清理失败', err)
     return 'deleted-with-warning'
   }
@@ -296,7 +303,10 @@ async function removeTasks(taskIds: string[], updateState?: TaskDeletionStateUpd
     updatedTasks: [...updatedTasks.values()],
     updatedConversations: [...updatedConversations.values()],
   })
-  if (deletedTasks.length) void recordSyncDeletion('tasks', deletedTasks.map((task) => task.id))
+  if (deletedTasks.length) {
+    await recordSyncDeletion('tasks', deletedTasks.map((task) => task.id))
+    scheduleCloudDeletionSync([...updatedTasks.keys()], [...updatedConversations.keys()])
+  }
   await deleteUnreferencedImageIds(deletedImageIds)
   return deletedTasks.length
 }
@@ -380,5 +390,6 @@ export async function deleteAgentConversation(id: string, deleteRelatedTasks = f
     }
   })
   if (deleteRelatedTasks) await removeMultipleTasks([...taskIds])
-  void recordSyncDeletion('agentConversations', [id])
+  await recordSyncDeletion('agentConversations', [id])
+  scheduleCloudDeletionSync()
 }

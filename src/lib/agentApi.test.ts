@@ -276,6 +276,25 @@ describe('callAgentResponsesApi', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+  })
+
+  it('sends GLM hybrid Agent input, tools and authentication through the same-origin Responses route', async () => {
+    vi.stubEnv('DEV', false)
+    vi.stubEnv('VITE_ZCODE_PROXY_AVAILABLE', 'true')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+      id: 'glm-response', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Ready' }] }],
+    }))
+    const profile = createDefaultOpenAIProfile({ baseUrl: 'https://zcode.aisenno.com/v1', model: 'glm-5.4', apiKey: 'test-key', apiMode: 'responses', streamImages: false })
+    const input = [{ role: 'user', content: [{ type: 'input_text', text: 'Create a poster' }, { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' }] }]
+    const result = await callAgentResponsesApi({ settings: { ...DEFAULT_SETTINGS, agentApiConfigMode: 'hybrid' }, profile, params: DEFAULT_PARAMS, input })
+    expect(result.text).toBe('Ready')
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/zcode-api/responses')
+    expect(init?.headers).toMatchObject({ Authorization: 'Bearer test-key', 'Content-Type': 'application/json' })
+    const body = JSON.parse(String(init?.body))
+    expect(body).toMatchObject({ model: 'glm-5.4', input })
+    expect(body.tools.map((tool: { name: string }) => tool.name)).toContain('generate_image')
   })
 
   it('收到响应头后流式停顿时仍按超时中止，并给出中文原因', async () => {

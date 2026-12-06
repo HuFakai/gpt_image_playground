@@ -139,6 +139,7 @@ export async function reconcileTaskDomainAndImages({
   defaultFavoriteCollectionId,
   imageSourceUrls,
   selectedTaskIds,
+  deletionChanges,
   onBlobConfirmed,
 }: {
   storage: SyncStorage
@@ -154,7 +155,8 @@ export async function reconcileTaskDomainAndImages({
   defaultFavoriteCollectionId: string | null
   imageSourceUrls: Record<string, string>
   selectedTaskIds?: Set<string>
-  onBlobConfirmed?: () => Promise<void>
+  deletionChanges?: { tasks: string[]; agentConversations: string[] }
+  onBlobConfirmed?: (images: Record<string, SyncImageMeta>) => Promise<void>
 }): Promise<TaskDomainReconcileResult> {
   const localSnapshot = useStore.getState()
   const storedTasks = (await getAllTasks())
@@ -191,7 +193,7 @@ export async function reconcileTaskDomainAndImages({
     taskPull.changes.favoriteMeta,
   )
   const convRes = resolveEntityMap(localConvMap, localSync.baseline.agentConversations, localConvDiff, taskPull.changes.agentConversations, { preferRemoteOnFirstSyncConflict: true })
-  const favoriteMetaBaseline = selectedTaskIds && favMetaRes.outbound ? localSync.baseline.favoriteMeta : favMetaRes.baseline
+  const favoriteMetaBaseline = (selectedTaskIds || deletionChanges) && favMetaRes.outbound ? localSync.baseline.favoriteMeta : favMetaRes.baseline
 
   if (selectedTaskIds) {
     const favoriteIds = new Set(storedTasks.filter((task) => selectedTaskIds.has(task.id))
@@ -212,6 +214,22 @@ export async function reconcileTaskDomainAndImages({
     if (favMetaRes.outbound) {
       favMetaRes.outbound = undefined
     }
+  }
+
+  if (deletionChanges) {
+    for (const [result, baseline, ids] of [
+      [taskRes, localSync.baseline.tasks, new Set(deletionChanges.tasks)],
+      [favRes, localSync.baseline.favoriteCollections, new Set<string>()],
+      [convRes, localSync.baseline.agentConversations, new Set(deletionChanges.agentConversations)],
+    ] as const) {
+      for (const [id, record] of Object.entries(result.outbound)) {
+        if (record.deleted || ids.has(id)) continue
+        delete result.outbound[id]
+        if (baseline[id]) result.baseline[id] = baseline[id]
+        else delete result.baseline[id]
+      }
+    }
+    favMetaRes.outbound = undefined
   }
 
   const sanitizedTasksMap: Record<string, TaskRecord> = {}
@@ -255,7 +273,7 @@ export async function reconcileTaskDomainAndImages({
   const imagesToUploadMeta: Record<string, SyncImageMeta> = {}
   const uploadSourceIds = selectedTaskIds
     ? collectReferencedImageIds(mergedTasksList.filter((task) => selectedTaskIds.has(task.id)), [])
-    : needFullBlobVerify ? allMergedReferencedIds : outboundReferencedImageIds
+    : needFullBlobVerify && !deletionChanges ? allMergedReferencedIds : outboundReferencedImageIds
   const uploadCandidates = Array.from(uploadSourceIds).filter((id) => localImageIds.has(id))
   const missingOutboundImageIds = Array.from(outboundReferencedImageIds).filter(
     (id) => !localImageIds.has(id) && !remoteImagesMap[id],
@@ -307,7 +325,7 @@ export async function reconcileTaskDomainAndImages({
               uploadedImages++
             }
             knownRemoteBlobs.add(blobHash)
-            await onBlobConfirmed?.()
+            await onBlobConfirmed?.(remoteImagesMap)
           })()
           pendingBlobs.set(blobHash, pending)
         }
@@ -379,11 +397,11 @@ export async function reconcileTaskDomainAndImages({
     }
     : null
 
-  // 本机本次确实发出了任务或会话删除、且未丢失已有基线记录时，顺手计算已无存活引用的云端原图以便自动清理
+  // 基线完整时清理未引用原图；已确认存在的孤立文件可在中断后继续处理。
   let cloudBlobsToDelete: string[] = []
-  const hasOutboundRecordDeletion = Object.values(taskRes.outbound).some((r) => r.deleted)
-    || Object.values(convRes.outbound).some((r) => r.deleted)
-  if (hasOutboundRecordDeletion) {
+  const hasOutboundRecordDeletion = Object.values(taskRes.outbound).some((rec) => rec.deleted)
+    || Object.values(convRes.outbound).some((rec) => rec.deleted)
+  if (Object.keys(localSync.remoteImages).length) {
     const allLiveBaselinePresent = Object.entries(taskRes.baseline).every(([id, entry]) => entry.deleted || id in sanitizedTasksMap)
       && Object.entries(convRes.baseline).every(([id, entry]) => entry.deleted || id in convRes.items)
     if (allLiveBaselinePresent) {
@@ -395,7 +413,7 @@ export async function reconcileTaskDomainAndImages({
       const unreferencedHashes = new Set<string>()
       for (const meta of Object.values(localSync.remoteImages)) {
         const hash = meta?.blobHash?.toLowerCase()
-        if (hash && BLOB_HASH_RE.test(hash) && !survivingBlobHashes.has(hash)) {
+        if (hash && BLOB_HASH_RE.test(hash) && !survivingBlobHashes.has(hash) && (hasOutboundRecordDeletion || knownRemoteBlobs.has(hash))) {
           unreferencedHashes.add(hash)
         }
       }

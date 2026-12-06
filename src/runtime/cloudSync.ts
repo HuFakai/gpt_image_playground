@@ -3,7 +3,7 @@ import { hasActiveDataOperations, runExclusiveDataOperation } from '../lib/dataO
 import { endDataProgress, setDataProgressCancelable, startDataProgress, updateDataProgress, useSettingsDataTransfer } from '../lib/dataProgress'
 import { getAllAgentConversations, getAllTasks } from '../lib/db'
 import { createErrorDialog } from '../lib/errorDialog'
-import { collectReferencedImageIds } from '../lib/imageReferences'
+import { collectReferencedImageIds, getReferencedImageIds } from '../lib/imageReferences'
 import { isTauri } from '../lib/platform'
 import { isPresetConfigOnlyEnabled } from '../lib/presetConfig'
 import { throwIfAborted } from '../lib/serverSentEvents'
@@ -144,10 +144,11 @@ export async function testCloudSyncConnection(config: SyncConfig, signal?: Abort
 }
 
 export interface CloudSyncOptions {
-  reason?: 'manual' | 'startup'
+  reason?: 'manual' | 'startup' | 'deletion'
   configOverride?: SyncConfig
   storageOverride?: SyncStorage
   taskIds?: string[]
+  deletionChanges?: { tasks: string[]; agentConversations: string[] }
 }
 
 export interface CloudSyncResult {
@@ -250,7 +251,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
         }
         activeVaultId = remoteVaultId
         // 仅在本次包含任务域同步时更新本机记录的云端图片清理纪元，避免只同步配置时跳过图片复核
-        activeBlobsGcAt = syncTasks && !selectedTaskIds ? remoteBlobsGcAt : localSync.remoteBlobsGcAt
+        activeBlobsGcAt = syncTasks && !selectedTaskIds && reason !== 'deletion' ? remoteBlobsGcAt : localSync.remoteBlobsGcAt
         lockedMeta = {
           ...remoteMeta,
           lock: { action: 'sync' as SyncLockAction, deviceId: localSync.deviceId, lockedAt: Date.now() },
@@ -304,12 +305,14 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
             bumpHlc,
             knownRemoteBlobs,
             selectedTaskIds,
-            onBlobConfirmed: () => saveLocalSyncState({
+            deletionChanges: reason === 'deletion' ? options.deletionChanges ?? { tasks: [], agentConversations: [] } : undefined,
+            onBlobConfirmed: (remoteImages) => saveLocalSyncState({
               ...localSync,
               lastHlc: currentHlc,
               remoteVaultId: activeVaultId,
               remoteBlobsGcAt: activeBlobsGcAt,
               knownRemoteBlobs: Array.from(knownRemoteBlobs),
+              remoteImages,
             }, localSync),
             favoriteCollections: latestStore.favoriteCollections,
             defaultFavoriteCollectionId: latestStore.defaultFavoriteCollectionId,
@@ -403,6 +406,11 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
           customProviders: syncSettings ? {} : localSync.pendingDeletes.customProviders,
         }
         nextBaseline = pruneSyncBaseline(nextBaseline)
+        const cleanupHashes = new Set(taskResult?.cloudBlobsToDelete ?? [])
+        const nextRemoteImages = {
+          ...Object.fromEntries(Object.entries(localSync.remoteImages).filter(([, image]) => cleanupHashes.has(image.blobHash))),
+          ...(taskResult?.activeRemoteImages ?? localSync.remoteImages),
+        }
 
         const persistSyncState = async () => {
           const nextState: LocalSyncState = {
@@ -416,7 +424,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
             appliedSettingsFiles: nextAppliedSettingsFiles,
             coveredSettingsDeltas: nextCoveredSettingsDeltas,
             knownRemoteBlobs: Array.from(knownRemoteBlobs),
-            remoteImages: taskResult?.activeRemoteImages ?? localSync.remoteImages,
+            remoteImages: nextRemoteImages,
             baseline: nextBaseline,
             pendingDeletes: nextPendingDeletes,
             lastSyncAt: Date.now(),
@@ -429,7 +437,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
 
         // 6. 后置维护（可取消，不影响已完成的同步）：清理本次删除释放的云端原图 + 定期压实快照
         const current = useStore.getState()
-        const referencedHashes = new Set(Array.from(collectReferencedImageIds(current.tasks, current.agentConversations))
+        const referencedHashes = new Set(Array.from(getReferencedImageIds(current))
           .map((id) => (taskResult?.activeRemoteImages[id] ?? localSync.remoteImages[id])?.blobHash))
         const cloudBlobsToDelete = (taskResult?.cloudBlobsToDelete ?? []).filter((hash) => !referencedHashes.has(hash))
         const taskDeltasCount = taskPull ? taskPull.activeDeltaPaths.length + (pushedTaskDeltaPath ? 1 : 0) : 0
@@ -445,22 +453,28 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
           updateDataProgress('清理云端未引用图片', 0, cloudBlobsToDelete.length, 'image')
           let cleanedDone = 0
           let attemptedAnyCloudBlob = false
+          let cleanupError: unknown
           try {
             await runWithConcurrency(cloudBlobsToDelete, concurrency, signal, async (hash, workerSignal) => {
-              knownRemoteBlobs.delete(hash)
               attemptedAnyCloudBlob = true
               await storage.delete(blobHashToRemoteKey(hash), workerSignal)
+              knownRemoteBlobs.delete(hash)
+              for (const [id, image] of Object.entries(nextRemoteImages)) {
+                if (image.blobHash === hash) delete nextRemoteImages[id]
+              }
               updateDataProgress('清理云端未引用图片', ++cleanedDone, cloudBlobsToDelete.length, 'image')
             })
           } catch (cleanErr) {
             if (!signal.aborted) console.warn('同步后清理云端未引用图片失败', cleanErr)
+            cleanupError = cleanErr
           }
           if (attemptedAnyCloudBlob) {
             const nextGcAt = Math.max(Date.now(), (metaBlobsGcAtForUnlock ?? 0) + 1)
             metaBlobsGcAtForUnlock = nextGcAt
-            activeBlobsGcAt = nextGcAt
+            activeBlobsGcAt = needFullBlobVerify && (selectedTaskIds || reason === 'deletion') ? localSync.remoteBlobsGcAt : nextGcAt
             await persistSyncState()
           }
+          if (cleanupError && !signal.aborted) throw cleanupError
         }
 
         const domainsToCompact = [
@@ -499,7 +513,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
           }
         }
 
-        useStore.getState().showToast(summary === '已是最新' ? '同步完成，当前已是最新' : `同步完成：${summary}`, 'success')
+        useStore.getState().showToast(reason === 'deletion' ? '云端删除已同步' : summary === '已是最新' ? '同步完成，当前已是最新' : `同步完成：${summary}`, 'success')
 
         return {
           synced: true,
@@ -527,7 +541,7 @@ export async function syncCloudData(options: CloudSyncOptions = {}): Promise<Clo
       }))
       const detail = err instanceof Error ? err.message.trim() : String(err).trim()
       const hint = syncSettingsEnabled && err instanceof SettingsConflictError ? '可在「设置 → 云同步」中取消勾选「包含配置」后重试' : ''
-      useStore.getState().showToast([reason === 'manual' ? '云同步失败' : '启动自动同步失败', detail, hint].filter(Boolean).join('：'), 'error', true)
+      useStore.getState().showToast([reason === 'deletion' ? '云端删除同步失败' : reason === 'manual' ? '云同步失败' : '启动自动同步失败', detail, hint].filter(Boolean).join('：'), 'error', true)
       return emptyResult
     },
   })

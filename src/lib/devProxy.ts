@@ -108,6 +108,11 @@ export function buildApiUrl(
   }
 
   const normalizedBaseUrl = normalizeBaseUrl(trimmedBaseUrl, apiVersion)
+  if (!isTauri && (import.meta.env.DEV || import.meta.env.VITE_ZCODE_PROXY_AVAILABLE === 'true')
+    && normalizedBaseUrl.replace(/\/+$/, '') === 'https://zcode.aisenno.com/v1'
+    && ['responses', 'models'].includes(endpointPath)) {
+    return `/zcode-api/${endpointPath}`
+  }
   if (!isTauri && (import.meta.env.DEV || import.meta.env.VITE_GROK_PROXY_AVAILABLE === 'true') && normalizedBaseUrl.replace(/\/+$/, '') === DEFAULT_GROK_BASE_URL) {
     return `/grok-api/${endpointPath}`
   }

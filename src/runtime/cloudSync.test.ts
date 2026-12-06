@@ -277,6 +277,97 @@ describe('cloudSync end-to-end incremental sync', () => {
     expect(useDataProgress.getState().progress).toBeNull()
   })
 
+  it('cleans a task deleted during its image upload, while preserving shared images', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('deleted-upload', 'original', ['unique', 'shared'], 100)
+    const remaining = makeTask('remaining', 'keep', ['shared'], 90)
+    mockDb.tasks.set(first.id, first)
+    mockDb.tasks.set(remaining.id, remaining)
+    mockDb.images.set('unique', { id: 'unique', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    mockDb.images.set('shared', { id: 'shared', dataUrl: IMG_PNG_2, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first, remaining] })
+    const put = remote.put.bind(remote)
+    let deleted = false
+    remote.put = async (...args) => {
+      await put(...args)
+      if (!deleted && args[0].startsWith('blobs/')) {
+        deleted = true
+        mockDb.tasks.delete(first.id)
+        useStore.setState({ tasks: [remaining] })
+        await recordSyncDeletion('tasks', [first.id])
+      }
+    }
+    expect((await syncCloudData({ storageOverride: remote })).synced).toBe(true)
+    expect(remote.files.size).toBeGreaterThan(0)
+    expect((await syncCloudData({ reason: 'deletion', storageOverride: remote })).synced).toBe(true)
+    expect((await remote.listRecursive('blobs')).length).toBe(1)
+    expect(useStore.getState().tasks.map((task) => task.id)).toEqual([remaining.id])
+    expect(JSON.parse(mockDb.syncState!).baseline.tasks[first.id].deleted).toBe(true)
+  })
+
+  it('keeps failed cloud image deletions available for a later retry', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('deleted-retry', 'original', ['unique'], 100)
+    mockDb.tasks.set(first.id, first)
+    mockDb.images.set('unique', { id: 'unique', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first] })
+    await syncCloudData({ storageOverride: remote })
+    mockDb.tasks.delete(first.id)
+    useStore.setState({ tasks: [] })
+    await recordSyncDeletion('tasks', [first.id])
+    const remove = remote.delete.bind(remote)
+    remote.delete = async (key) => {
+      if (key.startsWith('blobs/')) throw new Error('temporary delete failure')
+      await remove(key)
+    }
+    expect((await syncCloudData({ reason: 'deletion', storageOverride: remote })).synced).toBe(false)
+    expect(Object.keys(JSON.parse(mockDb.syncState!).remoteImages)).toContain('unique')
+    remote.delete = remove
+    expect((await syncCloudData({ reason: 'deletion', storageOverride: remote })).synced).toBe(true)
+    expect(await remote.listRecursive('blobs')).toEqual([])
+  })
+
+  it('does not upload unrelated local tasks while synchronizing a deletion', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('delete-me', 'original', ['unique'], 100)
+    mockDb.tasks.set(first.id, first)
+    mockDb.images.set('unique', { id: 'unique', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first] })
+    await syncCloudData({ storageOverride: remote })
+    const unrelated = makeTask('not-selected', 'local only', ['local-image'], 110)
+    mockDb.tasks.delete(first.id)
+    mockDb.tasks.set(unrelated.id, unrelated)
+    mockDb.images.set('local-image', { id: 'local-image', dataUrl: IMG_PNG_2, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [unrelated] })
+    await recordSyncDeletion('tasks', [first.id])
+    expect(await syncCloudData({ reason: 'deletion', storageOverride: remote })).toMatchObject({ synced: true, uploadedTasks: 0, uploadedImages: 0 })
+    expect(await remote.listRecursive('blobs')).toEqual([])
+    expect(JSON.parse(mockDb.syncState!).baseline.tasks[unrelated.id]).toBeUndefined()
+    expect((await syncCloudData({ storageOverride: remote })).uploadedTasks).toBe(1)
+  })
+
+  it('keeps pending full image verification after a deletion-only pass observes remote cleanup', async () => {
+    const remote = createMemoryStorage()
+    const first = makeTask('delete-first', 'original', ['first-image'], 100)
+    const second = makeTask('keep-second', 'original', ['second-image'], 90)
+    mockDb.tasks.set(first.id, first)
+    mockDb.tasks.set(second.id, second)
+    mockDb.images.set('first-image', { id: 'first-image', dataUrl: IMG_PNG_1, createdAt: 1, source: 'generated' })
+    mockDb.images.set('second-image', { id: 'second-image', dataUrl: IMG_PNG_2, createdAt: 1, source: 'generated' })
+    useStore.setState({ tasks: [first, second] })
+    await syncCloudData({ storageOverride: remote })
+    const state = JSON.parse(mockDb.syncState!)
+    const secondHash = state.remoteImages['second-image'].blobHash as string
+    await remote.delete(`blobs/${secondHash.slice(0, 2)}/${secondHash}`)
+    const meta = JSON.parse(new TextDecoder().decode(remote.files.get('meta.json')!))
+    remote.files.set('meta.json', new TextEncoder().encode(JSON.stringify({ ...meta, blobsGcAt: Date.now() })))
+    mockDb.tasks.delete(first.id)
+    useStore.setState({ tasks: [second] })
+    await recordSyncDeletion('tasks', [first.id])
+    expect(await syncCloudData({ reason: 'deletion', storageOverride: remote })).toMatchObject({ synced: true, uploadedImages: 0 })
+    expect((await syncCloudData({ storageOverride: remote })).uploadedImages).toBe(1)
+  })
+
   it('keeps settings edited while a configuration delta is being published', async () => {
     const remote = createMemoryStorage()
     const config = { ...TEST_SYNC_CONFIG, syncSettings: true }

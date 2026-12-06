@@ -37,6 +37,7 @@ export default defineConfig(async ({ command, mode }) => {
       __DEV_PROXY_CONFIG__: JSON.stringify(devProxyConfig),
       'import.meta.env.VITE_GROK_PROXY_AVAILABLE': JSON.stringify(process.env.VERCEL === '1' ? 'true' : 'false'),
       'import.meta.env.VITE_AGNES_PROXY_AVAILABLE': JSON.stringify(process.env.VERCEL === '1' ? 'true' : 'false'),
+      'import.meta.env.VITE_ZCODE_PROXY_AVAILABLE': JSON.stringify(process.env.VERCEL === '1' ? 'true' : 'false'),
     },
     test: {
       // Node 25+ 自带全局 localStorage，未指定 --localstorage-file 时为 undefined，还会挡住 jsdom 的实现
@@ -48,6 +49,12 @@ export default defineConfig(async ({ command, mode }) => {
       strictPort: Boolean(process.env.TAURI_ENV_PLATFORM),
       watch: { ignored: ['**/src-tauri/**'] },
       proxy: {
+        '/zcode-api': {
+          target: 'https://zcode.aisenno.com',
+          changeOrigin: true,
+          secure: true,
+          rewrite: (path) => path.replace(/^\/zcode-api/, '/v1'),
+        },
         '/agnes-api': {
           target: 'https://apihub.agnes-ai.com',
           changeOrigin: true,

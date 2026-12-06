@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildApiUrl, buildProfileApiUrl, normalizeBaseUrl, normalizeDevProxyConfig, normalizeNewApiBaseUrl } from './devProxy'
 
 describe('normalizeBaseUrl', () => {
@@ -50,6 +50,17 @@ describe('New API 版本前缀', () => {
 })
 
 describe('buildApiUrl', () => {
+  afterEach(() => vi.unstubAllEnvs())
+  it.each(['https://zcode.aisenno.com/v1', 'https://zcode.aisenno.com/v1/'])('routes the configured ZCode Responses endpoint through the deployment proxy: %s', (base) => {
+    vi.stubEnv('DEV', false)
+    vi.stubEnv('VITE_ZCODE_PROXY_AVAILABLE', 'true')
+    expect(buildApiUrl(base, 'responses')).toBe('/zcode-api/responses')
+    expect(buildApiUrl(base, 'models')).toBe('/zcode-api/models')
+    expect(buildApiUrl('https://other.example/v1', 'responses')).toBe('https://other.example/v1/responses')
+    expect(buildApiUrl(base, 'images/edits')).toBe('https://zcode.aisenno.com/v1/images/edits')
+    vi.stubEnv('VITE_ZCODE_PROXY_AVAILABLE', 'false')
+    expect(buildApiUrl(base, 'responses')).toBe('https://zcode.aisenno.com/v1/responses')
+  })
   it('uses the same-origin proxy prefix when API proxy is enabled', () => {
     expect(buildApiUrl('http://api.example.com/v1', 'images/edits', null, true)).toBe(
       '/api-proxy/images/edits',
